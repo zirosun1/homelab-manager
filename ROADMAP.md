@@ -1,0 +1,10 @@
+# Roadmap
+
+1. Complete local Docker read-only discovery through Socket Proxy — implemented and verified (containers/detail, networks, SSE events, outage recovery).
+2. NPM read-only API adapter, token expiry/relogin, cert expiry, host filters, and evidence-based/manual correlation — implemented and mock/unit tested. Run against an explicitly authorized test NPM instance before calling it operationally verified.
+3. Add integration handling for NPM 2FA if needed; current adapter safely reports 2FA as unsupported.
+4. Add health history and configurable LAN/Tailscale/external service URLs.
+5. Review TrueNAS deployment/backup/restore after real NPM validation. No NAS or real NPM was contacted during this work.
+
+6. Service Graph — implemented: typed normalized graph, evidence/confidence-based Docker/NPM/catalog construction, partial-source reporting, graph filters/API, interactive SVG UI, and persistent manual relationships. Run the new graph unit/API tests plus the opt-in Compose Docker integration checks; real NPM graph data remains mock-only until an authorized disposable NPM test environment is available.
+7. Consider a virtualized/canvas graph renderer if real deployments exceed the SVG layout's practical node count; add configurable host identities and user-managed service dependency edges.

@@ -1,0 +1,100 @@
+# Homelab Manager
+
+Local-first homelab dashboard with read-only Docker and Nginx Proxy Manager adapters. Docker can use mock fixtures or the local Engine through Socket Proxy. NPM can use mock data or an explicitly configured read-only API user. No TrueNAS instance is accessed.
+
+## Start locally
+
+```sh
+docker context use desktop-linux
+docker compose up -d --build
+```
+
+Open <http://localhost:8000>. Defaults are `DOCKER_MODE=mock` and `NPM_MODE=mock`.
+
+## Use real local Docker Desktop
+
+```sh
+DOCKER_MODE=real docker compose --profile docker-proxy --profile docker-tests up -d --build
+```
+
+`docker-proxy` is private to the Compose network, allows only configured read endpoints with `POST=0`, and is the only container with a read-only Docker socket mount. The app itself has no socket mount. `docker-tests` adds disposable running/stopped containers and a bridge network.
+
+## Configure NPM
+
+The official NPM OpenAPI schema documents `POST /api/tokens` for login and GET endpoints for Proxy Hosts, Redirection Hosts, Dead Hosts, and Certificates. Resource calls use Bearer JWT. Proxy Hosts are requested with `expand=certificate`; certificate expiry is read from `expires_on`. See the [official NPM API schema](https://github.com/NginxProxyManager/nginx-proxy-manager/blob/develop/backend/schema/swagger.json), [token request schema](https://github.com/NginxProxyManager/nginx-proxy-manager/blob/develop/backend/schema/paths/tokens/post.json), and [certificate schema](https://github.com/NginxProxyManager/nginx-proxy-manager/blob/develop/backend/schema/components/certificate-object.json).
+
+Create a local ignored env file and limit its file permissions:
+
+```sh
+cp .env.example .env
+chmod 600 .env
+```
+
+Set these values in `.env` using a dedicated NPM user with view-only permissions for Proxy Hosts, Redirection Hosts, Dead Hosts, and Certificates:
+
+```dotenv
+NPM_MODE=real
+NPM_BASE_URL=http://npm-host-or-service:81
+NPM_EMAIL=readonly-user@example.invalid
+NPM_PASSWORD=replace-with-local-secret
+```
+
+`NPM_BASE_URL` is the NPM origin (the client adds `/api`). Then recreate the app:
+
+```sh
+docker compose up -d --build
+```
+
+The token is kept in process memory only, never SQLite or browser state. The adapter refreshes it before expiry and reauthenticates once after a 401. Changing credentials means updating the protected env file and recreating the app. Do not commit `.env` or paste credentials into frontend fields. Accounts requiring NPM 2FA are reported as unsupported; no challenge token is returned to the browser. The NPM integration stays in mock mode in this workspace because no real NPM connection was authorized.
+
+All NPM resource operations are GET. The one authentication request is the documented `POST /api/tokens`; no host, certificate, or credential mutation API is called. The local `PUT /api/npm/proxy-hosts/{id}/link` only saves a Homelab Manager SQLite association and does not send anything to NPM.
+
+## Reverse Proxy dashboard and correlation
+
+The Reverse Proxy panel shows domains, backend scheme/host/port, SSL state, certificate expiry, enabled state, and an evidence-based Docker/Service Catalog match. Filters include all, active, disabled, no SSL, and certificate problems. Automatic correlation uses backend IPs, network aliases, container names, port evidence, and Service Catalog metadata. Name-only matches stay low confidence. “Link” stores an explicit local association in SQLite.
+
+## Tests
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/pytest -q
+DOCKER_MODE=real NPM_MODE=mock docker compose --profile docker-proxy --profile docker-tests up -d --build
+DOCKER_INTEGRATION=1 .venv/bin/pytest -q tests/test_docker_integration.py
+```
+
+NPM real integration is opt-in and was not run here. After configuring a disposable NPM test account, run:
+
+```sh
+set -a
+. ./.env
+set +a
+NPM_INTEGRATION=1 .venv/bin/pytest -q tests/test_npm_integration.py
+```
+
+This test performs only login and GET requests. It does not create/change/delete hosts, certificates, or credentials.
+
+Latest Service Graph verification: **29 passed, 6 skipped** in the regular suite; **5 passed** in the Docker Desktop integration suite (including graph discovery, source outage/recovery, SSE events, and manual-edge persistence after Compose restart). NPM remains **mock-only**; no real NPM or TrueNAS was contacted. The regular-suite skips are opt-in Docker integration cases and the opt-in real-NPM case.
+
+## Stop
+
+```sh
+docker compose --profile docker-proxy --profile docker-tests down
+```
+
+This stops the app and local Docker fixtures without deleting SQLite. Add `-v` only when intentionally removing the database volume.
+
+## Service Graph
+
+Open <http://localhost:8000/graph> for the interactive infrastructure map. It combines Docker containers/networks, NPM proxy/redirection/dead hosts and domains, and Service Catalog entries. Use type, state, source, confidence, and text filters. Wheel zooms, dragging pans, and clicking a node shows metadata and adjacent nodes. Select an edge to inspect its evidence. Environment values, NPM credentials, bearer tokens, and certificate private material are never graph metadata.
+
+Automatic relationship confidence follows explicit evidence:
+
+- `confirmed`: direct Docker facts (container-to-engine, inspected network attachment, NPM declared domain) or an exact container network IP plus internal backend port.
+- `probable`: a unique backend match through a network alias/container name with matching port, or an exact Service Catalog endpoint match.
+- `weak`: name/alias without port proof or an ambiguous endpoint match.
+- `unknown`: evidence is insufficient to infer a relationship; the builder omits inferred edges rather than inventing a confirmed link.
+
+Manual edges are saved in SQLite table `graph_manual_relationships` and survive a Compose restart. The UI can create, edit, and delete these local relationships. Endpoint/type pairs are validated and duplicate pairs are rejected. Automatic edges are regenerated on every graph request; manual edges are merged afterward and retained during source outages using safe node snapshots.
+
+Graph APIs: `GET /api/graph` (query: `node_type`, `state`, `source`, `confidence`, `q`), `GET /api/graph/nodes/{node_id}`, `GET /api/graph/edges/{edge_id}`, and `GET|POST|PUT|DELETE /api/graph/manual-relationships[/{edge_id}]`.

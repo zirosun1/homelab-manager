@@ -1,0 +1,53 @@
+services:
+  homelab-manager:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_PATH: /data/homelab.db
+      DOCKER_MODE: ${DOCKER_MODE:-mock}
+      DOCKER_API_URL: ${DOCKER_API_URL:-http://docker-proxy:2375}
+      NPM_MODE: ${NPM_MODE:-mock}
+      NPM_BASE_URL: ${NPM_BASE_URL:-}
+      NPM_EMAIL: ${NPM_EMAIL:-}
+      NPM_PASSWORD: ${NPM_PASSWORD:-}
+    volumes:
+      - homelab-data:/data
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+  docker-proxy:
+    image: tecnativa/docker-socket-proxy@sha256:2cfd6b651b35e7721f16a1c7920e2892ba1d24f534c66395881e3777b6335774
+    profiles: [docker-proxy]
+    environment:
+      CONTAINERS: 1
+      NETWORKS: 1
+      EVENTS: 1
+      INFO: 1
+      PING: 1
+      VERSION: 1
+      POST: 0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    read_only: true
+    tmpfs: [/tmp, /run]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+  docker-test-running:
+    image: alpine:3.21
+    profiles: [docker-tests]
+    command: ["sh", "-c", "while true; do sleep 30; done"]
+    networks: [default, docker-test-net]
+  docker-test-stopped:
+    image: alpine:3.21
+    profiles: [docker-tests]
+    command: ["sh", "-c", "exit 0"]
+    restart: "no"
+    networks: [default, docker-test-net]
+networks:
+  default: {}
+  docker-test-net:
+    driver: bridge
+volumes:
+  homelab-data:
