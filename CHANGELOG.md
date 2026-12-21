@@ -36,3 +36,8 @@
 - Expanded DNS name/IP boundary coverage, upstream status/error sanitation, concurrent duplicate-create coverage, and frontend ownership/error assertions.
 - Multi-process serialization remains unsupported; real AdGuard/NPM integration remains opt-in and was not run.
 - Hardening verification: 65 passed / 7 skipped in the full Python suite, 5 passed in Docker integration, 8 passed in Node frontend suites; inline JavaScript syntax and `git diff --check` passed.
+
+## Unreleased — Service Lifecycle Management design
+- Added `LIFECYCLE_DESIGN.md` describing preview-before-apply workflow, operation/step state model, API contracts, ownership semantics, safe persistence, failure reconciliation, recovery, and staged acceptance gates.
+- Updated architecture and roadmap to record current prerequisites and strict initial scope: Service Catalog and policy-approved AdGuard DNS only; Docker and NPM remain read-only.
+- Design-only change. No lifecycle runtime code, database schema, endpoints, Docker/NPM/AdGuard connections, or external mutations were added or run.

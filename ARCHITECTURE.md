@@ -80,3 +80,11 @@ The deterministic synthetic performance checks cover 20, 100, 300, and 1,000 con
 
 
 One local synthetic run measured graph construction / SVG markup generation as 20 containers: 0.601 / 0.086 ms; 100: 1.733 / 0.223 ms; 300: 5.875 / 0.858 ms; 1,000: 27.829 / 2.027 ms. The browser was smoke-checked with the real local Docker graph at its current 20 nodes. These timings do not measure DOM paint/interaction at 1,000 nodes or API latency from an Engine with 1,000 containers.
+
+## Service Lifecycle Management (design)
+
+The proposed lifecycle workflow is documented in [LIFECYCLE_DESIGN.md](LIFECYCLE_DESIGN.md). It is not implemented. The design places a planner over the existing adapters, emits an immutable read-only preview, and requires an authenticated operator to confirm the exact preview digest before creating a durable operation journal. The executor records each step before and after effects, verifies external state, and exposes partial or unknown outcomes instead of retrying uncertain writes.
+
+Initial write scope is Service Catalog plus policy-approved AdGuard DNS rewrites. Docker remains GET-only through Socket Proxy; NPM remains read-only; neither discovered Docker/NPM resources nor existing DNS rows become managed through correlation. Existing AdGuard ownership is the source of truth until a transactional migration to any unified ledger is designed. Lifecycle graph provenance must remain distinct from both direct adapter evidence and `operator_assertion` manual relationships.
+
+The current app has no authenticated principal, versioned migration framework, operation journal, durable worker, network-aware service target model, or health history. These are prerequisites or explicit implementation steps, not current capabilities. The AdGuard mutation lock is process-local and is insufficient for multiple workers. Apply must remain unavailable until authentication or a trusted-local boundary and durable recovery/claim behavior are in place. Preview/API/state/persistence contracts and failure policy are specified in [LIFECYCLE_DESIGN.md](LIFECYCLE_DESIGN.md).
