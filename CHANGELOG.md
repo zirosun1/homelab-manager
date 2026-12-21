@@ -27,4 +27,12 @@
 - Added mock/real AdGuard adapter using Basic Auth and official rewrite list/add/update/delete endpoints only; credentials remain server-side and mutations validate current upstream state.
 - Added stable domain+answer IDs, A/AAAA/CNAME validation, optional enabled compatibility, SQLite ownership for app-created rewrites, unmanaged-record confirmations, and duplicate/conflict handling.
 - Added Dashboard DNS Rewrite table, create/edit/delete flow, error feedback, exact Service Catalog/NPM links, and graph nodes/edges for DNS, bounded CNAME chains, exact IP evidence and partial-source outages.
-- Added adapter, auth, malformed response, timeout, CRUD, ownership, duplicate, secret-redaction and graph tests. Latest verification: 46 passed / 7 skipped in the main suite, 5 passed in the local Docker integration suite, and 5 passed in Node frontend tests. No real AdGuard Home, NPM, or TrueNAS was contacted; real AdGuard integration remains opt-in.
+- Added adapter, auth, malformed response, timeout, CRUD, ownership, duplicate, secret-redaction and graph tests. Initial integration verification: 46 passed / 7 skipped in the main suite, 5 passed in the local Docker integration suite, and 5 passed in Node frontend tests. No real AdGuard Home, NPM, or TrueNAS was contacted; real AdGuard integration remains opt-in.
+
+## Unreleased — AdGuard Hardening
+- Serialized full DNS rewrite mutation critical sections with a process-local `RLock`, while leaving GET requests independent.
+- Disabled HTTP redirects so Basic Auth is never sent to same-host, cross-host, or scheme-changing redirect targets.
+- Reconciled ambiguous mutation results with a fresh list read and no blind write retry; ownership changes now wait for verified upstream state.
+- Expanded DNS name/IP boundary coverage, upstream status/error sanitation, concurrent duplicate-create coverage, and frontend ownership/error assertions.
+- Multi-process serialization remains unsupported; real AdGuard/NPM integration remains opt-in and was not run.
+- Hardening verification: 65 passed / 7 skipped in the full Python suite, 5 passed in Docker integration, 8 passed in Node frontend suites; inline JavaScript syntax and `git diff --check` passed.

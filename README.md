@@ -74,7 +74,7 @@ NPM_INTEGRATION=1 .venv/bin/pytest -q tests/test_npm_integration.py
 
 This test performs only login and GET requests. It does not create/change/delete hosts, certificates, or credentials.
 
-Latest verification after AdGuard integration: **46 passed, 7 skipped** in the Python suite; **5 passed** in the local Docker Desktop integration suite; **5 passed** in the Node frontend state/markup suite. The skipped checks include opt-in real AdGuard/NPM tests. AdGuard Home and NPM remained mock-only; TrueNAS was not contacted.
+Latest verification after AdGuard hardening: **65 passed, 7 skipped** in the Python suite; **5 passed** in the local Docker Desktop integration suite; **8 passed** across Node frontend suites. The skipped checks include opt-in real AdGuard/NPM tests. AdGuard Home and NPM remained mock-only; TrueNAS was not contacted.
 
 ## Stop
 
@@ -132,9 +132,15 @@ ADGUARD_USERNAME=
 ADGUARD_PASSWORD=
 ```
 
-DNS Rewrites are shown on the Dashboard. Each mutation refreshes AdGuard's current rewrite list, rejects duplicates/conflicts and validates hostnames/IPs. Existing records are unmanaged. SQLite records only the IDs/pairs created by Homelab Manager; password and Authorization headers are never stored. Update/delete of an unmanaged record requires explicit operator confirmation. There is no bulk sync/cleanup and no other AdGuard settings API. Real AdGuard integration tests require a disposable test instance and `ADGUARD_INTEGRATION=1`; they are not run by default.
+DNS Rewrites are shown on the Dashboard. Each mutation refreshes AdGuard's current rewrite list, rejects duplicates/conflicts and validates hostnames/IPs. Existing records are unmanaged. SQLite records only the IDs/pairs created by Homelab Manager; password and Authorization headers are never stored. Update/delete of an unmanaged record requires explicit operator confirmation and does not assign ownership.
+
+All mutations serialize through a process-local lock across read, validation, write, verification, and ownership commit. This covers one Python process only; do not run multiple Uvicorn workers or replicas if reliable write serialization is required. HTTPX does not follow redirects, including same-host redirects, so Basic Auth cannot be forwarded to another host or scheme. Trusted LAN HTTP remains available but transmits Basic Auth without transport encryption on that LAN.
+
+After an ambiguous write timeout/connection failure the app rereads the rewrite list and does not retry the mutation. It returns success only when the desired record state is visible; otherwise it reports that the operator must verify state before retrying. Ownership is added/updated/removed only after the relevant state is confirmed. No bulk sync/cleanup or other AdGuard settings API exists. Real AdGuard integration tests require a disposable test instance and `ADGUARD_INTEGRATION=1`; they are not run by default.
 
 ```sh
 ADGUARD_MODE=mock docker compose up -d --build
 .venv/bin/pytest -q tests/test_adguard.py
+.venv/bin/pytest -q tests/test_adguard_hardening.py tests/test_adguard_ui.py
+node --test tests/adguard_ui.test.cjs
 ```

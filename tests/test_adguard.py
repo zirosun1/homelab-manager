@@ -77,6 +77,7 @@ def test_unmanaged_record_requires_explicit_confirmation():
     assert unmanaged['managed_by_homelab_manager'] is False
     assert client.put('/api/adguard/rewrites/'+unmanaged['id'],json={'domain':unmanaged['domain'],'answer':'192.0.2.55'}).status_code==409
     assert client.put('/api/adguard/rewrites/'+unmanaged['id'],json={'domain':unmanaged['domain'],'answer':'192.0.2.55','confirm_unmanaged':True}).status_code==200
+    assert next(x for x in client.get('/api/adguard/rewrites').json()['rewrites'] if x['domain']=='nas.home.arpa')['managed_by_homelab_manager'] is False
     rows=client.get('/api/adguard/rewrites').json()['rewrites'];unmanaged=next(x for x in rows if x['domain']=='nas.home.arpa')
     assert client.delete('/api/adguard/rewrites/'+unmanaged['id']).status_code==409
     assert client.delete('/api/adguard/rewrites/'+unmanaged['id']+'?confirm_unmanaged=true').status_code==200
@@ -114,3 +115,16 @@ def test_enabled_omission_and_record_id_stability():
     b=client.get('/api/adguard/rewrites').json()['rewrites']
     found=next(x for x in b if x['domain']=='a.home.arpa')
     assert a['id']==found['id'] and found['enabled'] is None
+
+
+def test_ownership_survives_new_app_client_and_failed_upstream_delete():
+    created=client.post('/api/adguard/rewrites',json={'domain':'persistent.home.arpa','answer':'192.0.2.90'}).json()
+    restarted=TestClient(main.app)
+    assert next(x for x in restarted.get('/api/adguard/rewrites').json()['rewrites'] if x['id']==created['id'])['managed_by_homelab_manager'] is True
+    class DeleteFails(AdGuardAdapter):
+        def delete(self,*args):raise AdGuardUnavailable('secret transport data')
+    copy=DeleteFails('mock');copy._mock_records=[dict(x) for x in main.app.state.adguard_adapter._mock_records]
+    main.app.state.adguard_adapter=copy
+    response=client.delete('/api/adguard/rewrites/'+created['id'])
+    with main.db() as con:owners=con.execute('SELECT id FROM adguard_managed_rewrites').fetchall()
+    assert response.status_code==502 and 'secret transport data' not in response.text and len(owners)==1

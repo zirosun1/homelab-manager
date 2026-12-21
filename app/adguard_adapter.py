@@ -15,10 +15,12 @@ class AdGuardUnavailable(AdGuardError): pass
 class AdGuardInvalidResponse(AdGuardError): pass
 class AdGuardConflict(AdGuardError): pass
 class AdGuardNotFound(AdGuardError): pass
+class AdGuardRateLimited(AdGuardError): pass
 
 
 def normalize_record(domain: str, answer: str, enabled=None) -> dict:
-    domain = domain.strip().lower().rstrip('.')
+    domain = domain.strip().lower()
+    if domain.endswith('.'):domain=domain[:-1]
     if domain.startswith('*.'):
         domain = '*.' + domain[2:]
         host = domain[2:]
@@ -28,7 +30,7 @@ def normalize_record(domain: str, answer: str, enabled=None) -> dict:
         raise ValueError('Invalid DNS domain')
     try:
         ascii_host = host.encode('idna').decode('ascii')
-        if any(len(label) > 63 or not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]*[a-z0-9])?', label) for label in ascii_host.split('.')):
+        if len(ascii_host)+(2 if domain.startswith('*.') else 0)>253 or any(len(label) > 63 or not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]*[a-z0-9])?', label) for label in ascii_host.split('.')):
             raise ValueError
     except (UnicodeError, ValueError):
         raise ValueError('Invalid DNS domain') from None
@@ -36,12 +38,16 @@ def normalize_record(domain: str, answer: str, enabled=None) -> dict:
     try: ipaddress.ip_address(host)
     except ValueError: pass
     else: raise ValueError('DNS rewrite domain must be a hostname')
-    answer = answer.strip().rstrip('.')
+    answer = answer.strip()
+    if answer.endswith('.'):answer=answer[:-1]
     try:
         parsed = ipaddress.ip_address(answer)
+        if getattr(parsed,'scope_id',None):raise ValueError('Scoped IPv6 addresses are not valid rewrite answers')
         answer = parsed.compressed
         record_type = 'A' if parsed.version == 4 else 'AAAA'
     except ValueError:
+        if ':' in answer:
+            raise ValueError('Invalid IPv6 answer')
         if re.fullmatch(r'\d+(?:\.\d+){3}', answer):
             raise ValueError('Invalid IPv4 answer')
         candidate = answer.lower()
@@ -53,7 +59,7 @@ def normalize_record(domain: str, answer: str, enabled=None) -> dict:
             ascii_answer = candidate.encode('idna').decode('ascii')
         except UnicodeError:
             raise ValueError('Invalid CNAME target') from None
-        if any(len(label) > 63 or not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]*[a-z0-9])?', label) for label in ascii_answer.split('.')):
+        if len(ascii_answer)>253 or any(len(label) > 63 or not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]*[a-z0-9])?', label) for label in ascii_answer.split('.')):
             raise ValueError('Invalid CNAME target')
         answer = ascii_answer
         record_type = 'CNAME'
@@ -80,11 +86,12 @@ class AdGuardAdapter:
 
     def _request(self, method, path, payload=None):
         try:
-            with httpx.Client(timeout=self.timeout, transport=self.transport, auth=(self.username, self.password)) as client:
+            with httpx.Client(timeout=self.timeout, transport=self.transport, auth=(self.username, self.password), follow_redirects=False) as client:
                 response = client.request(method, self.base_url + '/control' + path, json=payload)
             if response.status_code in (401, 403): raise AdGuardAuthenticationError('AdGuard authentication failed')
             if response.status_code == 409: raise AdGuardConflict('AdGuard rewrite conflicts with an existing record')
             if response.status_code == 404: raise AdGuardNotFound('AdGuard rewrite was not found')
+            if response.status_code == 429: raise AdGuardRateLimited('AdGuard is rate limiting requests')
             if 400 <= response.status_code < 500: raise AdGuardInvalidResponse('AdGuard rejected the rewrite request; verify API version and record format')
             response.raise_for_status()
             if response.content:

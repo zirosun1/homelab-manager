@@ -1,5 +1,7 @@
 from __future__ import annotations
 import os, sqlite3, time, json
+import threading
+from functools import wraps
 from contextlib import contextmanager
 from urllib.parse import urlparse, quote
 import httpx
@@ -9,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator, model_validator
 from app.docker_adapter import DockerAdapter, DockerAPIError, DockerNotFound
 from app.npm_adapter import NPMAdapter, NPMError, NPMNotFound, NPMAuthenticationError, NPMUnavailable, NPMInvalidResponse
-from app.adguard_adapter import AdGuardAdapter, AdGuardError, AdGuardAuthenticationError, AdGuardUnavailable, AdGuardInvalidResponse, AdGuardConflict, AdGuardNotFound, normalize_record, rewrite_id
+from app.adguard_adapter import AdGuardAdapter, AdGuardError, AdGuardAuthenticationError, AdGuardUnavailable, AdGuardInvalidResponse, AdGuardConflict, AdGuardNotFound, AdGuardRateLimited, normalize_record, rewrite_id
 from app.correlation import correlate_backend
 from app.graph_service import GraphService, GraphEdge, GraphNode, GraphDocument, EdgeType, Confidence, valid_relationship, NODE_TYPES, CONFIDENCE_LEVELS
 import uuid
@@ -24,6 +26,7 @@ app = FastAPI(title='Homelab Manager', version='0.1.0')
 app.state.docker_adapter = DockerAdapter(DOCKER_MODE, DOCKER_URL, engine_id=DOCKER_ENGINE_ID)
 app.state.npm_adapter = NPMAdapter(NPM_MODE,os.getenv('NPM_BASE_URL',''),os.getenv('NPM_EMAIL',''),os.getenv('NPM_PASSWORD',''))
 app.state.adguard_adapter = AdGuardAdapter(ADGUARD_MODE,os.getenv('ADGUARD_BASE_URL',''),os.getenv('ADGUARD_USERNAME',''),os.getenv('ADGUARD_PASSWORD',''))
+ADGUARD_MUTATION_LOCK=threading.RLock()
 app.mount('/static', StaticFiles(directory='app/static'), name='static')
 
 @contextmanager
@@ -87,10 +90,38 @@ class DNSRewriteIn(BaseModel):
 def adguard_error(exc):
     if isinstance(exc,AdGuardAuthenticationError):return HTTPException(502,'AdGuard authentication failed')
     if isinstance(exc,AdGuardUnavailable):return HTTPException(502,'AdGuard Home is unavailable')
+    if isinstance(exc,AdGuardRateLimited):return HTTPException(429,'AdGuard is rate limiting requests; try again shortly')
     if isinstance(exc,AdGuardInvalidResponse):return HTTPException(502,'AdGuard returned an invalid response')
     if isinstance(exc,AdGuardConflict):return HTTPException(409,'AdGuard rewrite conflicts with an existing record')
     if isinstance(exc,AdGuardNotFound):return HTTPException(404,'AdGuard rewrite was not found')
     return HTTPException(502,'AdGuard API error')
+
+def serialize_adguard_mutation(function):
+    @wraps(function)
+    def serialized(*args,**kwargs):
+        with ADGUARD_MUTATION_LOCK:return function(*args,**kwargs)
+    return serialized
+
+def reconcile_adguard_state():
+    """Read after an uncertain mutation. Never repeats the write request."""
+    try:return adguard_adapter().list_rewrites()
+    except AdGuardError:raise HTTPException(503,'AdGuard mutation outcome is uncertain; verify the rewrite state before retrying') from None
+
+def perform_adguard_mutation_and_verify(mutation):
+    try:mutation()
+    except (AdGuardUnavailable,AdGuardInvalidResponse,AdGuardNotFound):return reconcile_adguard_state()
+    except AdGuardError as exc:raise adguard_error(exc) from None
+    try:return adguard_adapter().list_rewrites()
+    except AdGuardError:return reconcile_adguard_state()
+
+def uncertain_mutation_error():
+    return HTTPException(502,'AdGuard did not confirm the requested state; verify the rewrite state before retrying')
+
+def is_desired_record(row,record):
+    if not row:return False
+    if record.get('enabled') is not None and row.get('enabled') is not None and row.get('enabled')!=record['enabled']:return False
+    if record.get('enabled') is not None and row.get('enabled') is None:return False
+    return row['domain']==record['domain'] and row['answer']==record['answer']
 
 def adguard_rows():
     rows=adguard_adapter().list_rewrites()
@@ -107,45 +138,54 @@ def get_adguard_rewrites():
     except AdGuardError as exc:raise adguard_error(exc) from exc
 
 @app.post('/api/adguard/rewrites',status_code=201)
+@serialize_adguard_mutation
 def create_adguard_rewrite(payload:DNSRewriteIn):
     item=normalize_record(payload.domain,payload.answer,payload.enabled);rid=rewrite_id(item['domain'],item['answer'])
     try:
         current=adguard_adapter().list_rewrites()
         if any(x['id']==rid or x['domain'].casefold()==item['domain'].casefold() for x in current):raise HTTPException(409,'A rewrite for this domain already exists')
-        adguard_adapter().add(item['domain'],item['answer'],item['enabled'])
-        refreshed=adguard_adapter().list_rewrites()
+        refreshed=perform_adguard_mutation_and_verify(lambda:adguard_adapter().add(item['domain'],item['answer'],item['enabled']))
         saved=next((x for x in refreshed if x['id']==rid),None)
-        if not saved:raise HTTPException(502,'AdGuard did not return the created rewrite')
+        if not is_desired_record(saved,item):raise uncertain_mutation_error()
         with db() as c:c.execute('INSERT INTO adguard_managed_rewrites(id,domain,answer) VALUES(?,?,?)',(rid,item['domain'],item['answer']))
         return {**saved,'managed_by_homelab_manager':True}
     except AdGuardError as exc:raise adguard_error(exc) from exc
 
 @app.put('/api/adguard/rewrites/{rewrite_key}')
+@serialize_adguard_mutation
 def update_adguard_rewrite(rewrite_key:str,payload:DNSRewriteIn):
     item=normalize_record(payload.domain,payload.answer,payload.enabled)
     try:
         current=adguard_adapter().list_rewrites();old=next((x for x in current if x['id']==rewrite_key),None)
-        if not old:raise HTTPException(404,'AdGuard rewrite was not found')
         with db() as c:owned=c.execute('SELECT 1 FROM adguard_managed_rewrites WHERE id=?',(rewrite_key,)).fetchone() is not None
+        if not old:
+            if owned:
+                with db() as c:c.execute('DELETE FROM adguard_managed_rewrites WHERE id=?',(rewrite_key,))
+            raise HTTPException(404,'AdGuard rewrite was not found; it may have changed outside Homelab Manager')
         if not owned and not payload.confirm_unmanaged:raise HTTPException(409,'Editing an unmanaged record requires confirm_unmanaged=true')
         destination=next((x for x in current if x['domain'].casefold()==item['domain'].casefold() and x['id']!=rewrite_key),None)
         if destination:raise HTTPException(409,'A rewrite for the target domain already exists')
-        adguard_adapter().update(old['domain'],old['answer'],item['domain'],item['answer'],item['enabled'])
-        refreshed=adguard_adapter().list_rewrites();saved=next((x for x in refreshed if x['id']==rewrite_id(item['domain'],item['answer'])),None)
-        if not saved:raise HTTPException(502,'AdGuard did not return the updated rewrite')
+        refreshed=perform_adguard_mutation_and_verify(lambda:adguard_adapter().update(old['domain'],old['answer'],item['domain'],item['answer'],item['enabled']))
+        saved=next((x for x in refreshed if x['id']==rewrite_id(item['domain'],item['answer'])),None)
+        if not is_desired_record(saved,item):raise uncertain_mutation_error()
         if owned:
             with db() as c:c.execute('UPDATE adguard_managed_rewrites SET id=?,domain=?,answer=? WHERE id=?',(saved['id'],saved['domain'],saved['answer'],rewrite_key))
         return {**saved,'managed_by_homelab_manager':owned}
     except AdGuardError as exc:raise adguard_error(exc) from exc
 
 @app.delete('/api/adguard/rewrites/{rewrite_key}')
+@serialize_adguard_mutation
 def delete_adguard_rewrite(rewrite_key:str,confirm_unmanaged:bool=False):
     try:
         current=adguard_adapter().list_rewrites();old=next((x for x in current if x['id']==rewrite_key),None)
-        if not old:raise HTTPException(404,'AdGuard rewrite was not found')
         with db() as c:owned=c.execute('SELECT 1 FROM adguard_managed_rewrites WHERE id=?',(rewrite_key,)).fetchone() is not None
+        if not old:
+            if owned:
+                with db() as c:c.execute('DELETE FROM adguard_managed_rewrites WHERE id=?',(rewrite_key,))
+            raise HTTPException(404,'AdGuard rewrite was not found; it may have changed outside Homelab Manager')
         if not owned and not confirm_unmanaged:raise HTTPException(409,'Deleting an unmanaged record requires confirm_unmanaged=true')
-        adguard_adapter().delete(old['domain'],old['answer'])
+        refreshed=perform_adguard_mutation_and_verify(lambda:adguard_adapter().delete(old['domain'],old['answer']))
+        if any(x['id']==rewrite_key for x in refreshed):raise uncertain_mutation_error()
         if owned:
             with db() as c:c.execute('DELETE FROM adguard_managed_rewrites WHERE id=?',(rewrite_key,))
         return {'deleted':True,'managed_by_homelab_manager':owned}
