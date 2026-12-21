@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import re
 from datetime import datetime, timezone
 from typing import Literal
 from urllib.parse import quote, urlparse
@@ -32,6 +33,7 @@ class GraphEdge(BaseModel):
     evidence:list[str]=Field(default_factory=list)
     source:str
     manual:bool=False
+    evidence_source:str='unknown'
 
 class GraphSource(BaseModel):
     id:str
@@ -96,18 +98,27 @@ def safe_backend_host(value):
 
 def domain_id(domain):return 'domain:'+domain.lower().rstrip('.')
 
-def cert_status(expires_on):
+def cert_status(expires_on,now=None):
     if not expires_on:return 'unknown'
     try:
         expiry=datetime.fromisoformat(expires_on.replace('Z','+00:00'))
         if expiry.tzinfo is None:expiry=expiry.replace(tzinfo=timezone.utc)
-        days=(expiry-datetime.now(timezone.utc)).total_seconds()/86400
+        current=now or datetime.now(timezone.utc)
+        if current.tzinfo is None:current=current.replace(tzinfo=timezone.utc)
+        days=(expiry-current.astimezone(timezone.utc)).total_seconds()/86400
         return 'expired' if days<=0 else 'expiring' if days<=30 else 'valid'
     except (ValueError,AttributeError):return 'unknown'
 
 class GraphService:
-    def __init__(self,docker_adapter,npm_adapter,service_provider):
+    def __init__(self,docker_adapter,npm_adapter,service_provider,engine_id=None):
         self.docker=docker_adapter;self.npm=npm_adapter;self.service_provider=service_provider
+        self.engine_id=str(engine_id or getattr(docker_adapter,'engine_id','local'))
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}',self.engine_id):raise ValueError('Invalid Docker engine_id')
+
+    @property
+    def host_id(self):return f'host:docker-engine:{self.engine_id}'
+    def container_id(self,native_id):return f'docker_container:{self.engine_id}:{native_id}'
+    def network_id(self,native_id):return f'docker_network:{self.engine_id}:{native_id}'
 
     @staticmethod
     def _node(node_id,node_type,name,state,source,metadata):
@@ -115,7 +126,8 @@ class GraphService:
 
     @staticmethod
     def _edge(source_node,target_node,edge_type,confidence,evidence,source):
-        return GraphEdge(id=stable_edge_id(source_node,edge_type,target_node),source_node=source_node,target_node=target_node,type=edge_type,confidence=confidence,evidence=list(dict.fromkeys(str(x) for x in evidence if x)),source=source,manual=False)
+        evidence_source='docker_npm_correlation' if source=='correlation' else source
+        return GraphEdge(id=stable_edge_id(source_node,edge_type,target_node),source_node=source_node,target_node=target_node,type=edge_type,confidence=confidence,evidence=list(dict.fromkeys(str(x) for x in evidence if x)),source=source,manual=False,evidence_source=evidence_source)
 
     def build(self,manual_edges=())->GraphDocument:
         nodes={};edges={};sources=[]
@@ -127,8 +139,10 @@ class GraphService:
         try:network_rows=self.docker.networks();add_source('docker_networks','available')
         except DockerAPIError: add_source('docker_networks','unavailable','adapter_unavailable')
         docker_available=any(x.status=='available' for x in sources if x.id.startswith('docker_'))
-        host_id='host:docker-engine'
-        nodes[host_id]=self._node(host_id,'host','Local Docker Engine','available' if docker_available else 'unknown','docker',{'mode':self.docker.mode})
+        host_id=self.host_id
+        host_name='Local Docker Engine' if self.engine_id=='local' else f'Docker Engine ({self.engine_id})'
+        nodes[host_id]=self._node(host_id,'host',host_name,'available' if docker_available else 'unknown','docker',{'mode':self.docker.mode,'engine_id':self.engine_id})
+        network_ids_by_name={str(raw.get('Name')):self.network_id(raw.get('Id') or raw.get('Name')) for raw in network_rows if raw.get('Name')}
         # Detailed inspect is read-only and never copies Config.Env or arbitrary labels.
         detail_failures=0
         for row in container_rows:
@@ -143,15 +157,12 @@ class GraphService:
             for item in row.get('Ports') or []:
                 ports.append({'private':item.get('PrivatePort'),'public':item.get('PublicPort'),'protocol':item.get('Type'),'ip':item.get('IP')})
             image=row.get('Image') or (detail.get('Config') or {}).get('Image')
-            node_id='docker_container:'+str(cid)
-            nodes[node_id]=self._node(node_id,'docker_container',name,state,'docker',{'image':image,'created':detail.get('Created') or row.get('Created'),'started_at':(detail.get('State') or {}).get('StartedAt'),'published_ports':ports,'networks':{key:{'ip':value.get('IPAddress'),'aliases':value.get('Aliases') or []} for key,value in network_details.items()},'restart_policy':((detail.get('HostConfig') or {}).get('RestartPolicy') or {}).get('Name')})
+            node_id=self.container_id(cid)
+            nodes[node_id]=self._node(node_id,'docker_container',name,state,'docker',{'engine_id':self.engine_id,'engine_container_id':str(cid),'image':image,'created':detail.get('Created') or row.get('Created'),'started_at':(detail.get('State') or {}).get('StartedAt'),'published_ports':ports,'networks':{key:{'ip':value.get('IPAddress'),'aliases':value.get('Aliases') or []} for key,value in network_details.items()},'restart_policy':((detail.get('HostConfig') or {}).get('RestartPolicy') or {}).get('Name')})
             edge=self._edge(node_id,host_id,'runs_on','confirmed',['Docker Engine returned this container in its container inventory'],'docker')
             edges[edge.id]=edge
             for net_name in network_details:
-                target=next((key for key,node in nodes.items() if node.type=='docker_network' and node.name==net_name),None)
-                if target is None:
-                    raw=next((n for n in network_rows if n.get('Name')==net_name),None)
-                    target='docker_network:'+str((raw or {}).get('Id') or net_name)
+                target=network_ids_by_name.get(net_name,self.network_id(net_name))
                 edge=self._edge(node_id,target,'connected_to','confirmed',[f'Docker inspect attaches container to network {net_name}'],'docker')
                 edges[edge.id]=edge
         if detail_failures:
@@ -162,15 +173,8 @@ class GraphService:
             ips=[]
             for cfg in ((raw.get('IPAM') or {}).get('Config') or []):
                 if cfg.get('Subnet'):ips.append({'subnet':cfg.get('Subnet'),'gateway':cfg.get('Gateway')})
-            node_id='docker_network:'+str(network_id)
-            nodes[node_id]=self._node(node_id,'docker_network',raw.get('Name') or network_id,'available','docker',{'driver':raw.get('Driver'),'scope':raw.get('Scope'),'subnets':ips})
-        # Rebuild connected_to targets when networks arrived after containers.
-        for key,node in list(nodes.items()):
-            if node.type!='docker_container':continue
-            for net_name in node.metadata.get('networks',{}):
-                network=next((n for n in nodes.values() if n.type=='docker_network' and n.name==net_name),None)
-                if network:
-                    edge=self._edge(key,network.id,'connected_to','confirmed',[f'Docker inspect attaches container to network {net_name}'],'docker');edges[edge.id]=edge
+            node_id=self.network_id(network_id)
+            nodes[node_id]=self._node(node_id,'docker_network',raw.get('Name') or network_id,'available','docker',{'engine_id':self.engine_id,'engine_network_id':str(network_id),'driver':raw.get('Driver'),'scope':raw.get('Scope'),'subnets':ips})
         try:
             service_rows=self.service_provider()
             add_source('service_catalog','available')
@@ -186,13 +190,13 @@ class GraphService:
                 if did not in nodes:nodes[did]=self._node(did,'domain',domain,'cataloged','service_catalog',{'domain':domain,'sources':['service_catalog']})
                 else:nodes[did].metadata['sources']=sorted(set(nodes[did].metadata.get('sources',[])+['service_catalog']))
                 edge=self._edge(node_id,did,'exposes','probable',['Service Catalog URL identifies this domain'],'service_catalog');edges[edge.id]=edge
-        container_candidates=self._container_candidates(container_rows,container_details,nodes)
+        container_candidates=self._container_candidates(container_rows,container_details,nodes,self.engine_id)
         for item in service_rows:
             service_id=f"service:{item['id']}";configured=(item.get('container') or '').strip().lower().lstrip('/')
             if not configured:continue
-            matches=[c for c in container_candidates if configured in {c['id'].lower(),c['name'].lower(),*c['aliases']}]
+            matches=[c for c in container_candidates if configured in {c['id'].lower(),c['engine_container_id'],c['name'].lower(),*c['aliases']}]
             for match in matches:
-                confidence='confirmed' if configured==match['id'].lower() else 'weak'
+                confidence='confirmed' if configured==match['engine_container_id'] else 'weak'
                 evidence=['Service Catalog container metadata matches exact Docker container ID' if confidence=='confirmed' else 'Service Catalog container metadata matches container name/alias only']
                 if len(matches)>1:confidence='weak';evidence.append('Ambiguous: metadata matches multiple containers')
                 edge=self._edge(service_id,match['id'],'belongs_to',confidence,evidence,'service_catalog');edges[edge.id]=edge
@@ -278,6 +282,7 @@ class GraphService:
                     try:nodes[node_id]=GraphNode.model_validate(snapshot).model_copy(update={'state':'source_unavailable'})
                     except Exception:pass
             if edge.source_node not in nodes or edge.target_node not in nodes:continue
+            edge=edge.model_copy(update={'evidence_source':raw.get('evidence_source') or 'operator_assertion'})
             signature=(edge.source_node,edge.type,edge.target_node);manual_signatures.add(signature);edges[edge.id]=edge
         edges={key:value for key,value in edges.items() if value.manual or (value.source_node,value.type,value.target_node) not in manual_signatures}
         nodes_out=sorted(nodes.values(),key=lambda x:(x.type,x.name.lower(),x.id))
@@ -285,12 +290,12 @@ class GraphService:
         return GraphDocument(nodes=nodes_out,edges=edges_out,sources=sources,generated_at=datetime.now(timezone.utc).isoformat())
 
     @staticmethod
-    def _container_candidates(rows,details,nodes):
+    def _container_candidates(rows,details,nodes,engine_id='local'):
         result=[]
         for row in rows:
             cid=row.get('Id') or row.get('id')
             if not cid:continue
-            node=nodes.get('docker_container:'+str(cid))
+            node=nodes.get(f'docker_container:{engine_id}:{cid}')
             if not node:continue
             detail=details.get(cid,{})
             net=(detail.get('NetworkSettings') or {}).get('Networks') or row.get('NetworkSettings',{}).get('Networks') or {}
@@ -309,7 +314,7 @@ class GraphService:
                     if p.get('PrivatePort'):internal.add(int(p['PrivatePort']))
                     if p.get('PublicPort'):published.add(int(p['PublicPort']))
                 except (ValueError,TypeError):pass
-            result.append({'id':node.id,'name':name,'ips':ips,'aliases':aliases,'internal_ports':internal,'published_ports':published})
+            result.append({'id':node.id,'engine_container_id':str(cid).lower(),'name':name,'ips':ips,'aliases':aliases,'internal_ports':internal,'published_ports':published})
         return result
 
     def filtered(self,document:GraphDocument,node_type=None,state=None,source=None,confidence=None,q=None):

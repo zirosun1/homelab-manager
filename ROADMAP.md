@@ -8,3 +8,6 @@
 
 6. Service Graph — implemented: typed normalized graph, evidence/confidence-based Docker/NPM/catalog construction, partial-source reporting, graph filters/API, interactive SVG UI, and persistent manual relationships. Run the new graph unit/API tests plus the opt-in Compose Docker integration checks; real NPM graph data remains mock-only until an authorized disposable NPM test environment is available.
 7. Consider a virtualized/canvas graph renderer if real deployments exceed the SVG layout's practical node count; add configurable host identities and user-managed service dependency edges.
+
+8. Architecture hardening — added stable `DOCKER_ENGINE_ID` namespacing (default `local`) and legacy manual-link ID migration; marked manual evidence as operator assertion and styled it separately; made certificate expiry testable with a fixed UTC clock; preserved UI state across polling and added synthetic 20/100/300/1000 graph checks. No additional Docker Engine or NPM endpoint was configured.
+9. Revisit the SVG renderer only if measured browser paint/interaction becomes slow at real inventory scale. Candidate: Cytoscape.js Canvas/WebGL; evaluate keyboard navigation/accessibility and bundle cost before migration.

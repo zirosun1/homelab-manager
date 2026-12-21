@@ -15,3 +15,10 @@
 - Added graph detail/filter APIs and SQLite-backed manual relationship CRUD with allowed-type validation, duplicate prevention, source-outage snapshots, and no Docker/NPM writes.
 - Added responsive interactive Service Graph page with search, filters, zoom/pan, node/edge selection, neighbor navigation, confidence evidence, and manual relationship controls.
 - Added unit/API tests and an opt-in real local Docker Compose graph + SQLite restart persistence integration test. Current verification: 29 passed / 6 skipped in standard suite; 5 passed in Docker Desktop integration suite. NPM data is mock-only; no real NPM was contacted.
+
+## Unreleased — Architecture Hardening
+- Added stable `DOCKER_ENGINE_ID` identity with engine-scoped host/container/network node IDs and a compatibility migration for legacy single-engine manual relationship snapshots.
+- Added persisted `evidence_source=operator_assertion` for manual edges and distinct purple dashed UI treatment. The manual form no longer offers `confirmed`, while the existing manual relationship API shape stays compatible.
+- Made certificate expiry classification accept an injectable clock and added coverage for missing, invalid, naive, aware, expired, near-term, and >30-day dates.
+- Added state reconciliation for graph refresh: preserve selection/filter/viewport, update reappearing records, label source outages, and clear records removed from available sources.
+- Added deterministic graph construction/SVG markup checks for 20, 100, 300, and 1,000 nodes using existing Python and Node runtimes; no dependency or port changes. Verification: 37 passed / 6 skipped in pytest, 5 passed in Node frontend tests, 5 passed in local Docker integration. Synthetic timings and their scope are recorded in README.md and ARCHITECTURE.md.

@@ -1,6 +1,7 @@
 """Read-only Docker Engine adapter. The application only issues GET requests."""
 from __future__ import annotations
 import json
+import re
 from collections.abc import Iterator
 from urllib.parse import quote
 import httpx
@@ -14,13 +15,17 @@ class DockerNotFound(DockerAPIError):
     pass
 
 class DockerAdapter:
-    def __init__(self, mode: str = 'mock', base_url: str = 'http://docker-proxy:2375', timeout: float = 4.0, transport=None):
+    def __init__(self, mode: str = 'mock', base_url: str = 'http://docker-proxy:2375', timeout: float = 4.0, transport=None, engine_id: str = 'local'):
         mode = mode.lower().strip()
         if mode not in {'mock', 'real'}:
             raise ValueError('DOCKER_MODE must be mock or real')
         if not base_url.startswith(('http://', 'https://')):
             raise ValueError('Docker API URL must use HTTP(S); Unix socket access is not supported')
+        engine_id=str(engine_id).strip()
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}',engine_id):
+            raise ValueError('Docker engine_id must be a stable 1-64 character identifier')
         self.mode, self.base_url, self.timeout = mode, base_url.rstrip('/'), timeout
+        self.engine_id=engine_id
         self.transport = transport
 
     def _request(self, path: str):

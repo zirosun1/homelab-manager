@@ -82,11 +82,12 @@ def test_graph_reads_real_docker_and_manual_edge_survives_app_restart():
     app_node=names.get('homelab-manager-homelab-manager-1')
     fixture=names.get('homelab-manager-docker-test-running-1')
     assert app_node and fixture
+    engine=next(n for n in doc['nodes'] if n['type']=='host')
     assert any(n['type']=='docker_network' and n['name']=='homelab-manager_docker-test-net' for n in doc['nodes'])
-    body={'source_node':fixture['id'],'target_node':'host:docker-engine','type':'runs_on','confidence':'weak','evidence':['local Docker integration persistence probe']}
+    body={'source_node':fixture['id'],'target_node':engine['id'],'type':'runs_on','confidence':'weak','evidence':['local Docker integration persistence probe']}
     created=httpx.post(BASE+'/api/graph/manual-relationships',json=body,timeout=10)
     if created.status_code==409:
-        saved=next(x for x in httpx.get(BASE+'/api/graph/manual-relationships',timeout=10).json() if x['source_node']==fixture['id'] and x['target_node']=='host:docker-engine' and x['type']=='runs_on')
+        saved=next(x for x in httpx.get(BASE+'/api/graph/manual-relationships',timeout=10).json() if x['source_node']==fixture['id'] and x['target_node']==engine['id'] and x['type']=='runs_on')
     else:
         assert created.status_code==201,created.text
         saved=created.json()
@@ -102,6 +103,6 @@ def test_graph_reads_real_docker_and_manual_edge_survives_app_restart():
         time.sleep(.5)
     assert restored,'manual graph relationship did not survive Compose restart'
     persisted=httpx.get(BASE+'/api/graph',timeout=10).json()
-    assert any(e['id']==saved['id'] and e['manual'] for e in persisted['edges'])
+    assert any(e['id']==saved['id'] and e['manual'] and e['evidence_source']=='operator_assertion' for e in persisted['edges'])
     removed=httpx.delete(BASE+'/api/graph/manual-relationships/'+saved['id'],timeout=10)
     assert removed.status_code==200

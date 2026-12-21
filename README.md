@@ -9,7 +9,7 @@ docker context use desktop-linux
 docker compose up -d --build
 ```
 
-Open <http://localhost:8000>. Defaults are `DOCKER_MODE=mock` and `NPM_MODE=mock`.
+Open <http://localhost:8000>. Defaults are `DOCKER_MODE=mock`, `DOCKER_ENGINE_ID=local`, and `NPM_MODE=mock`.
 
 ## Use real local Docker Desktop
 
@@ -74,7 +74,7 @@ NPM_INTEGRATION=1 .venv/bin/pytest -q tests/test_npm_integration.py
 
 This test performs only login and GET requests. It does not create/change/delete hosts, certificates, or credentials.
 
-Latest Service Graph verification: **29 passed, 6 skipped** in the regular suite; **5 passed** in the Docker Desktop integration suite (including graph discovery, source outage/recovery, SSE events, and manual-edge persistence after Compose restart). NPM remains **mock-only**; no real NPM or TrueNAS was contacted. The regular-suite skips are opt-in Docker integration cases and the opt-in real-NPM case.
+Latest Architecture Hardening verification: **37 passed, 6 skipped** in the Python suite; **5 passed** in the local Docker Desktop integration suite; **5 passed** in the Node frontend state/markup suite. NPM remains **mock-only**; no real NPM or TrueNAS was contacted. The Python skips are opt-in Docker integration cases and the opt-in real-NPM case.
 
 ## Stop
 
@@ -98,3 +98,25 @@ Automatic relationship confidence follows explicit evidence:
 Manual edges are saved in SQLite table `graph_manual_relationships` and survive a Compose restart. The UI can create, edit, and delete these local relationships. Endpoint/type pairs are validated and duplicate pairs are rejected. Automatic edges are regenerated on every graph request; manual edges are merged afterward and retained during source outages using safe node snapshots.
 
 Graph APIs: `GET /api/graph` (query: `node_type`, `state`, `source`, `confidence`, `q`), `GET /api/graph/nodes/{node_id}`, `GET /api/graph/edges/{edge_id}`, and `GET|POST|PUT|DELETE /api/graph/manual-relationships[/{edge_id}]`.
+
+## Architecture hardening
+
+`DOCKER_ENGINE_ID` identifies the one configured Docker adapter; it defaults to `local`. Container/network node IDs are `docker_container:<engine_id>:<engine_object_id>` and `docker_network:<engine_id>:<engine_object_id>`, with one `host:docker-engine:<engine_id>` node per adapter. Give a configured engine ID a stable value before changing it. No additional engine connections are created by this option. Existing single-engine deployments keep working with the default `local`; old manual relationship endpoints and node snapshots are migrated on SQLite access.
+
+Manual relationships retain `source=manual` and persist `evidence_source=operator_assertion`. This identifies an operator assertion, not Docker/NPM evidence. The UI renders manual edges with a purple dashed line and labels the evidence category; its confidence selector does not offer `confirmed`. The existing CRUD fields remain accepted for API compatibility, and consumers should always check `manual` and `evidence_source` before interpreting confidence.
+
+Certificate classification accepts an optional fixed `now` value in `cert_status(expires_on, now=...)`. Naive values are interpreted as UTC, then compared in UTC. This makes expiry tests deterministic.
+
+The graph polls the full current document, reconciles selection by stable ID, then filters client-side. It preserves filter controls and viewport transform across refreshes, refreshes details when an ID reappears, shows source outages as temporary unavailability, and clears selection when an available source reports the object gone. The pure state/layout helper is tested using Node's built-in test runner (no package dependency): `.venv/bin/pytest -q tests/test_graph_ui_state.py`.
+
+
+Synthetic performance sample (single local run; Python graph build and Node SVG markup generation, not browser paint):
+
+| Docker containers | Graph build | SVG markup generation |
+| ---: | ---: | ---: |
+| 20 | 0.601 ms | 0.086 ms |
+| 100 | 1.733 ms | 0.223 ms |
+| 300 | 5.875 ms | 0.858 ms |
+| 1,000 | 27.829 ms | 2.027 ms |
+
+The UI was also opened against the local Compose graph. The 1,000-item SVG DOM paint/interaction path was not benchmarked in a browser.
