@@ -74,7 +74,7 @@ NPM_INTEGRATION=1 .venv/bin/pytest -q tests/test_npm_integration.py
 
 This test performs only login and GET requests. It does not create/change/delete hosts, certificates, or credentials.
 
-Latest Architecture Hardening verification: **37 passed, 6 skipped** in the Python suite; **5 passed** in the local Docker Desktop integration suite; **5 passed** in the Node frontend state/markup suite. NPM remains **mock-only**; no real NPM or TrueNAS was contacted. The Python skips are opt-in Docker integration cases and the opt-in real-NPM case.
+Latest verification after AdGuard integration: **46 passed, 7 skipped** in the Python suite; **5 passed** in the local Docker Desktop integration suite; **5 passed** in the Node frontend state/markup suite. The skipped checks include opt-in real AdGuard/NPM tests. AdGuard Home and NPM remained mock-only; TrueNAS was not contacted.
 
 ## Stop
 
@@ -120,3 +120,21 @@ Synthetic performance sample (single local run; Python graph build and Node SVG 
 | 1,000 | 27.829 ms | 2.027 ms |
 
 The UI was also opened against the local Compose graph. The 1,000-item SVG DOM paint/interaction path was not benchmarked in a browser.
+
+## AdGuard Home DNS rewrites
+
+AdGuard uses `ADGUARD_MODE=mock|real`. Configure `ADGUARD_BASE_URL`, `ADGUARD_USERNAME`, and `ADGUARD_PASSWORD` in a protected, untracked `.env` file; the adapter uses HTTP Basic Auth on the backend. The official OpenAPI endpoints used are `GET /control/rewrite/list`, `POST /control/rewrite/add`, `POST /control/rewrite/delete`, and `PUT /control/rewrite/update`. The list is an array of `{domain, answer, enabled?}` records; type is derived from the answer as A, AAAA, or CNAME. Older versions without `enabled` are shown as unknown. See [AdGuard Home OpenAPI](https://github.com/AdguardTeam/AdGuardHome/blob/master/openapi/openapi.yaml).
+
+```dotenv
+ADGUARD_MODE=mock
+ADGUARD_BASE_URL=http://adguard-home:3000
+ADGUARD_USERNAME=
+ADGUARD_PASSWORD=
+```
+
+DNS Rewrites are shown on the Dashboard. Each mutation refreshes AdGuard's current rewrite list, rejects duplicates/conflicts and validates hostnames/IPs. Existing records are unmanaged. SQLite records only the IDs/pairs created by Homelab Manager; password and Authorization headers are never stored. Update/delete of an unmanaged record requires explicit operator confirmation. There is no bulk sync/cleanup and no other AdGuard settings API. Real AdGuard integration tests require a disposable test instance and `ADGUARD_INTEGRATION=1`; they are not run by default.
+
+```sh
+ADGUARD_MODE=mock docker compose up -d --build
+.venv/bin/pytest -q tests/test_adguard.py
+```

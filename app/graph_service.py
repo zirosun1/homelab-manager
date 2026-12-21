@@ -10,9 +10,10 @@ from urllib.parse import quote, urlparse
 from pydantic import BaseModel, Field
 from app.docker_adapter import DockerAPIError
 from app.npm_adapter import NPMAuthenticationError, NPMError, NPMUnavailable
+from app.adguard_adapter import AdGuardError, AdGuardAuthenticationError, AdGuardUnavailable, AdGuardInvalidResponse, rewrite_id
 
-NodeType=Literal['host','docker_container','docker_network','service','npm_proxy_host','npm_redirection_host','npm_dead_host','domain']
-EdgeType=Literal['runs_on','connected_to','routes_to','exposes','belongs_to','depends_on']
+NodeType=Literal['host','docker_container','docker_network','service','npm_proxy_host','npm_redirection_host','npm_dead_host','domain','dns_server','dns_rewrite','dns_endpoint']
+EdgeType=Literal['runs_on','connected_to','routes_to','exposes','belongs_to','depends_on','resolves_to','resolves_domain','managed_by']
 Confidence=Literal['confirmed','probable','weak','unknown']
 
 class GraphNode(BaseModel):
@@ -46,8 +47,8 @@ class GraphDocument(BaseModel):
     sources:list[GraphSource]
     generated_at:str
 
-NODE_TYPES={'host','docker_container','docker_network','service','npm_proxy_host','npm_redirection_host','npm_dead_host','domain'}
-EDGE_TYPES={'runs_on','connected_to','routes_to','exposes','belongs_to','depends_on'}
+NODE_TYPES={'host','docker_container','docker_network','service','npm_proxy_host','npm_redirection_host','npm_dead_host','domain','dns_server','dns_rewrite','dns_endpoint'}
+EDGE_TYPES={'runs_on','connected_to','routes_to','exposes','belongs_to','depends_on','resolves_to','resolves_domain','managed_by'}
 CONFIDENCE_LEVELS={'confirmed','probable','weak','unknown'}
 RELATIONSHIP_RULES={
  'runs_on':({'docker_container'},{'host'}),
@@ -56,6 +57,9 @@ RELATIONSHIP_RULES={
  'exposes':({'npm_proxy_host','npm_redirection_host','npm_dead_host','service'},{'domain'}),
  'belongs_to':({'service'},{'docker_container'}),
  'depends_on':({'service'},{'service','docker_container','docker_network'}),
+ 'resolves_to':({'dns_rewrite','dns_endpoint'},{'dns_endpoint','dns_rewrite','domain','service','docker_container'}),
+ 'resolves_domain':({'dns_rewrite'},{'domain'}),
+ 'managed_by':({'dns_rewrite'},{'dns_server'}),
 }
 
 def valid_relationship(source_type:str,target_type:str,edge_type:str)->bool:
@@ -110,8 +114,8 @@ def cert_status(expires_on,now=None):
     except (ValueError,AttributeError):return 'unknown'
 
 class GraphService:
-    def __init__(self,docker_adapter,npm_adapter,service_provider,engine_id=None):
-        self.docker=docker_adapter;self.npm=npm_adapter;self.service_provider=service_provider
+    def __init__(self,docker_adapter,npm_adapter,service_provider,engine_id=None,adguard_adapter=None):
+        self.docker=docker_adapter;self.npm=npm_adapter;self.adguard=adguard_adapter;self.service_provider=service_provider
         self.engine_id=str(engine_id or getattr(docker_adapter,'engine_id','local'))
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}',self.engine_id):raise ValueError('Invalid Docker engine_id')
 
@@ -269,6 +273,59 @@ class GraphService:
             elif service_matches:
                 service=service_matches[0]
                 edge=self._edge(source_node,service_nodes[service['id']],'routes_to','probable',['NPM backend hostname and port exactly match Service Catalog URL metadata'],'correlation');edges[edge.id]=edge
+        if self.adguard is not None:
+            try:
+                rewrites=self.adguard.list_rewrites();add_source('adguard','available')
+                server_id='dns_server:adguard-home'
+                nodes[server_id]=self._node(server_id,'dns_server','AdGuard Home','available','adguard',{'mode':self.adguard.mode})
+                rewrite_by_domain={}
+                for record in rewrites:
+                    rid=record.get('id') or rewrite_id(record['domain'],record['answer'])
+                    domain=record['domain'];answer=record['answer'];rtype=record.get('record_type','CNAME')
+                    node_id=rid
+                    nodes[node_id]=self._node(node_id,'dns_rewrite',domain,'enabled' if record.get('enabled') is not False else 'disabled','adguard',{'domain':domain,'answer':answer,'record_type':rtype,'enabled':record.get('enabled'),'source':'adguard_home','managed_by_homelab_manager':bool(record.get('managed_by_homelab_manager'))})
+                    rewrite_by_domain[domain.lower()]=node_id
+                    owner_domain=domain_candidate(domain) or domain.lower().removeprefix('*.')
+                    owner_id=domain_id(owner_domain)
+                    if owner_id not in nodes:nodes[owner_id]=self._node(owner_id,'domain',owner_domain,'available','adguard',{'domain':owner_domain,'sources':['adguard']})
+                    edge=self._edge(node_id,owner_id,'resolves_domain','confirmed',[f'AdGuard rewrite rule applies to domain {domain}'],'adguard');edges[edge.id]=edge
+                    if record.get('managed_by_homelab_manager'):
+                        edge=self._edge(node_id,server_id,'managed_by','confirmed',['SQLite ownership record identifies Homelab Manager as creator'],'adguard');edges[edge.id]=edge
+                    target_domain=domain_candidate(answer) if rtype=='CNAME' else None
+                    if target_domain:
+                        did=domain_id(target_domain)
+                        if did not in nodes:nodes[did]=self._node(did,'domain',target_domain,'available','adguard',{'domain':target_domain,'sources':['adguard']})
+                        edge=self._edge(node_id,did,'resolves_to','confirmed',[f'AdGuard CNAME rewrite {domain} targets hostname {target_domain}'],'adguard');edges[edge.id]=edge
+                    elif rtype in {'A','AAAA'}:
+                        endpoint_id='dns_endpoint:'+answer.lower()
+                        if endpoint_id not in nodes:nodes[endpoint_id]=self._node(endpoint_id,'dns_endpoint',answer,'available','adguard',{'ip':answer,'record_type':rtype})
+                        edge=self._edge(node_id,endpoint_id,'resolves_to','confirmed',[f'AdGuard {rtype} rewrite answer is {answer}'],'adguard');edges[edge.id]=edge
+                        ip_matches=[candidate for candidate in container_candidates if answer.lower() in candidate['ips']]
+                        if len(ip_matches)==1:
+                            edge=self._edge(endpoint_id,ip_matches[0]['id'],'resolves_to','probable',[f'DNS answer {answer} equals Docker container network IP'],'docker_adguard_correlation');edges[edge.id]=edge
+                        elif len(ip_matches)>1:
+                            for candidate in ip_matches:
+                                edge=self._edge(endpoint_id,candidate['id'],'resolves_to','weak',[f'DNS answer {answer} matches a Docker IP but is ambiguous'],'docker_adguard_correlation');edges[edge.id]=edge
+                    for service in service_rows:
+                        endpoint=safe_url_host(service.get('url',''))
+                        if endpoint and endpoint['host']==domain.lower().removeprefix('*.'):
+                            edge=self._edge(node_id,service_nodes[service['id']],'resolves_to','probable',['Exact DNS rewrite domain matches the Service Catalog URL hostname'],'adguard_service_correlation');edges[edge.id]=edge
+                        elif endpoint and rtype in {'A','AAAA'} and endpoint['host']==answer.lower():
+                            edge=self._edge(node_id,service_nodes[service['id']],'resolves_to','probable',[f'Exact DNS {rtype} answer {answer} matches the Service Catalog URL IP'],'adguard_service_correlation');edges[edge.id]=edge
+            except AdGuardError as exc:
+                error='authentication_failed' if isinstance(exc,AdGuardAuthenticationError) else 'adapter_unavailable' if isinstance(exc,AdGuardUnavailable) else 'invalid_response'
+                add_source('adguard','unavailable',error)
+        # Bound CNAME-chain expansion and break cycles. Direct target edges above remain visible.
+        for start_domain,start_id in list(rewrite_by_domain.items()) if self.adguard is not None and 'rewrite_by_domain' in locals() else []:
+            seen={start_domain};cursor=start_domain
+            for _ in range(16):
+                node_id=rewrite_by_domain.get(cursor)
+                if not node_id:break
+                target=nodes[node_id].metadata.get('answer','').lower().rstrip('.')
+                target_node=rewrite_by_domain.get(target)
+                if not target_node or target in seen:break
+                edge=self._edge(node_id,target_node,'resolves_to','probable',['CNAME chain follows another AdGuard rewrite; traversal bounded to 16 hops'],'adguard');edges[edge.id]=edge
+                seen.add(target);cursor=target
         # Manual data survives source outages using the node snapshots saved at creation.
         manual_signatures=set()
         for raw in manual_edges:

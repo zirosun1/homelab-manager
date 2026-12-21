@@ -22,3 +22,9 @@
 - Made certificate expiry classification accept an injectable clock and added coverage for missing, invalid, naive, aware, expired, near-term, and >30-day dates.
 - Added state reconciliation for graph refresh: preserve selection/filter/viewport, update reappearing records, label source outages, and clear records removed from available sources.
 - Added deterministic graph construction/SVG markup checks for 20, 100, 300, and 1,000 nodes using existing Python and Node runtimes; no dependency or port changes. Verification: 37 passed / 6 skipped in pytest, 5 passed in Node frontend tests, 5 passed in local Docker integration. Synthetic timings and their scope are recorded in README.md and ARCHITECTURE.md.
+
+## Unreleased — AdGuard Home
+- Added mock/real AdGuard adapter using Basic Auth and official rewrite list/add/update/delete endpoints only; credentials remain server-side and mutations validate current upstream state.
+- Added stable domain+answer IDs, A/AAAA/CNAME validation, optional enabled compatibility, SQLite ownership for app-created rewrites, unmanaged-record confirmations, and duplicate/conflict handling.
+- Added Dashboard DNS Rewrite table, create/edit/delete flow, error feedback, exact Service Catalog/NPM links, and graph nodes/edges for DNS, bounded CNAME chains, exact IP evidence and partial-source outages.
+- Added adapter, auth, malformed response, timeout, CRUD, ownership, duplicate, secret-redaction and graph tests. Latest verification: 46 passed / 7 skipped in the main suite, 5 passed in the local Docker integration suite, and 5 passed in Node frontend tests. No real AdGuard Home, NPM, or TrueNAS was contacted; real AdGuard integration remains opt-in.

@@ -9,6 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator, model_validator
 from app.docker_adapter import DockerAdapter, DockerAPIError, DockerNotFound
 from app.npm_adapter import NPMAdapter, NPMError, NPMNotFound, NPMAuthenticationError, NPMUnavailable, NPMInvalidResponse
+from app.adguard_adapter import AdGuardAdapter, AdGuardError, AdGuardAuthenticationError, AdGuardUnavailable, AdGuardInvalidResponse, AdGuardConflict, AdGuardNotFound, normalize_record, rewrite_id
 from app.correlation import correlate_backend
 from app.graph_service import GraphService, GraphEdge, GraphNode, GraphDocument, EdgeType, Confidence, valid_relationship, NODE_TYPES, CONFIDENCE_LEVELS
 import uuid
@@ -18,9 +19,11 @@ DOCKER_MODE = os.getenv('DOCKER_MODE', 'mock').lower()
 DOCKER_URL = os.getenv('DOCKER_API_URL', 'http://docker-proxy:2375')
 DOCKER_ENGINE_ID = os.getenv('DOCKER_ENGINE_ID', 'local')
 NPM_MODE = os.getenv('NPM_MODE', 'mock').lower()
+ADGUARD_MODE = os.getenv('ADGUARD_MODE', 'mock').lower()
 app = FastAPI(title='Homelab Manager', version='0.1.0')
 app.state.docker_adapter = DockerAdapter(DOCKER_MODE, DOCKER_URL, engine_id=DOCKER_ENGINE_ID)
 app.state.npm_adapter = NPMAdapter(NPM_MODE,os.getenv('NPM_BASE_URL',''),os.getenv('NPM_EMAIL',''),os.getenv('NPM_PASSWORD',''))
+app.state.adguard_adapter = AdGuardAdapter(ADGUARD_MODE,os.getenv('ADGUARD_BASE_URL',''),os.getenv('ADGUARD_USERNAME',''),os.getenv('ADGUARD_PASSWORD',''))
 app.mount('/static', StaticFiles(directory='app/static'), name='static')
 
 @contextmanager
@@ -30,6 +33,7 @@ def db():
     try:
         con.execute('''CREATE TABLE IF NOT EXISTS services (id INTEGER PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL DEFAULT 'Other', url TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', container TEXT NOT NULL DEFAULT '')''')
         con.execute('''CREATE TABLE IF NOT EXISTS npm_service_links (host_id TEXT PRIMARY KEY, service_id INTEGER, container_id TEXT, updated_on TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+        con.execute('''CREATE TABLE IF NOT EXISTS adguard_managed_rewrites (id TEXT PRIMARY KEY, domain TEXT NOT NULL, answer TEXT NOT NULL, UNIQUE(domain,answer))''')
         con.execute('''CREATE TABLE IF NOT EXISTS graph_manual_relationships (id TEXT PRIMARY KEY, source_node TEXT NOT NULL, target_node TEXT NOT NULL, type TEXT NOT NULL, confidence TEXT NOT NULL, evidence TEXT NOT NULL, source_node_snapshot TEXT NOT NULL, target_node_snapshot TEXT NOT NULL, created_on TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_on TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(source_node,target_node,type))''')
         columns={row['name'] for row in con.execute('PRAGMA table_info(graph_manual_relationships)')}
         if 'evidence_source' not in columns:
@@ -68,6 +72,84 @@ class ServiceIn(BaseModel):
 
 def docker_adapter(): return app.state.docker_adapter
 def npm_adapter(): return app.state.npm_adapter
+def adguard_adapter(): return app.state.adguard_adapter
+
+class DNSRewriteIn(BaseModel):
+    domain: str = Field(min_length=1,max_length=253)
+    answer: str = Field(min_length=1,max_length=253)
+    enabled: bool|None = None
+    confirm_unmanaged: bool = False
+    @model_validator(mode='after')
+    def valid_record(self):
+        normalize_record(self.domain,self.answer,self.enabled)
+        return self
+
+def adguard_error(exc):
+    if isinstance(exc,AdGuardAuthenticationError):return HTTPException(502,'AdGuard authentication failed')
+    if isinstance(exc,AdGuardUnavailable):return HTTPException(502,'AdGuard Home is unavailable')
+    if isinstance(exc,AdGuardInvalidResponse):return HTTPException(502,'AdGuard returned an invalid response')
+    if isinstance(exc,AdGuardConflict):return HTTPException(409,'AdGuard rewrite conflicts with an existing record')
+    if isinstance(exc,AdGuardNotFound):return HTTPException(404,'AdGuard rewrite was not found')
+    return HTTPException(502,'AdGuard API error')
+
+def adguard_rows():
+    rows=adguard_adapter().list_rewrites()
+    with db() as c: owned={r['id'] for r in c.execute('SELECT id FROM adguard_managed_rewrites')}
+    return [{**row,'managed_by_homelab_manager':row['id'] in owned} for row in rows]
+
+class AdGuardInventory:
+    def __init__(self,adapter):self.adapter=adapter;self.mode=adapter.mode
+    def list_rewrites(self):return adguard_rows()
+
+@app.get('/api/adguard/rewrites')
+def get_adguard_rewrites():
+    try:return {'mode':adguard_adapter().mode,'rewrites':adguard_rows()}
+    except AdGuardError as exc:raise adguard_error(exc) from exc
+
+@app.post('/api/adguard/rewrites',status_code=201)
+def create_adguard_rewrite(payload:DNSRewriteIn):
+    item=normalize_record(payload.domain,payload.answer,payload.enabled);rid=rewrite_id(item['domain'],item['answer'])
+    try:
+        current=adguard_adapter().list_rewrites()
+        if any(x['id']==rid or x['domain'].casefold()==item['domain'].casefold() for x in current):raise HTTPException(409,'A rewrite for this domain already exists')
+        adguard_adapter().add(item['domain'],item['answer'],item['enabled'])
+        refreshed=adguard_adapter().list_rewrites()
+        saved=next((x for x in refreshed if x['id']==rid),None)
+        if not saved:raise HTTPException(502,'AdGuard did not return the created rewrite')
+        with db() as c:c.execute('INSERT INTO adguard_managed_rewrites(id,domain,answer) VALUES(?,?,?)',(rid,item['domain'],item['answer']))
+        return {**saved,'managed_by_homelab_manager':True}
+    except AdGuardError as exc:raise adguard_error(exc) from exc
+
+@app.put('/api/adguard/rewrites/{rewrite_key}')
+def update_adguard_rewrite(rewrite_key:str,payload:DNSRewriteIn):
+    item=normalize_record(payload.domain,payload.answer,payload.enabled)
+    try:
+        current=adguard_adapter().list_rewrites();old=next((x for x in current if x['id']==rewrite_key),None)
+        if not old:raise HTTPException(404,'AdGuard rewrite was not found')
+        with db() as c:owned=c.execute('SELECT 1 FROM adguard_managed_rewrites WHERE id=?',(rewrite_key,)).fetchone() is not None
+        if not owned and not payload.confirm_unmanaged:raise HTTPException(409,'Editing an unmanaged record requires confirm_unmanaged=true')
+        destination=next((x for x in current if x['domain'].casefold()==item['domain'].casefold() and x['id']!=rewrite_key),None)
+        if destination:raise HTTPException(409,'A rewrite for the target domain already exists')
+        adguard_adapter().update(old['domain'],old['answer'],item['domain'],item['answer'],item['enabled'])
+        refreshed=adguard_adapter().list_rewrites();saved=next((x for x in refreshed if x['id']==rewrite_id(item['domain'],item['answer'])),None)
+        if not saved:raise HTTPException(502,'AdGuard did not return the updated rewrite')
+        if owned:
+            with db() as c:c.execute('UPDATE adguard_managed_rewrites SET id=?,domain=?,answer=? WHERE id=?',(saved['id'],saved['domain'],saved['answer'],rewrite_key))
+        return {**saved,'managed_by_homelab_manager':owned}
+    except AdGuardError as exc:raise adguard_error(exc) from exc
+
+@app.delete('/api/adguard/rewrites/{rewrite_key}')
+def delete_adguard_rewrite(rewrite_key:str,confirm_unmanaged:bool=False):
+    try:
+        current=adguard_adapter().list_rewrites();old=next((x for x in current if x['id']==rewrite_key),None)
+        if not old:raise HTTPException(404,'AdGuard rewrite was not found')
+        with db() as c:owned=c.execute('SELECT 1 FROM adguard_managed_rewrites WHERE id=?',(rewrite_key,)).fetchone() is not None
+        if not owned and not confirm_unmanaged:raise HTTPException(409,'Deleting an unmanaged record requires confirm_unmanaged=true')
+        adguard_adapter().delete(old['domain'],old['answer'])
+        if owned:
+            with db() as c:c.execute('DELETE FROM adguard_managed_rewrites WHERE id=?',(rewrite_key,))
+        return {'deleted':True,'managed_by_homelab_manager':owned}
+    except AdGuardError as exc:raise adguard_error(exc) from exc
 
 def graph_document():
     with db() as c:
@@ -77,7 +159,7 @@ def graph_document():
         row['source_node_snapshot']=json.loads(row['source_node_snapshot'])
         row['target_node_snapshot']=json.loads(row['target_node_snapshot'])
         row['source']='manual';row['manual']=True
-    return GraphService(docker_adapter(),npm_adapter(),services).build(rows)
+    return GraphService(docker_adapter(),npm_adapter(),services,adguard_adapter=AdGuardInventory(adguard_adapter())).build(rows)
 
 class ManualRelationshipIn(BaseModel):
     source_node: str = Field(min_length=1,max_length=512)

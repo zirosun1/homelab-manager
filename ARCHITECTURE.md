@@ -8,6 +8,8 @@ flowchart LR
   SocketProxy -->|read-only filtered API| Engine[Docker Engine]
   FastAPI --> NPMAdapter[NPM API Adapter]
   NPMAdapter -->|POST /tokens only for auth; GET resources| NPM[Nginx Proxy Manager]
+  FastAPI --> AdGuardAdapter[AdGuard Adapter]
+  AdGuardAdapter -->|Basic Auth; rewrite endpoints only| AdGuard[AdGuard Home]
   FastAPI --> SQLite[(SQLite catalog + manual links)]
 ```
 
@@ -45,6 +47,14 @@ flowchart LR
 ```
 
 `GraphService` normalizes adapter data into stable typed nodes and edges. Node IDs are namespaced (`docker_container:<engine-id>`, `docker_network:<engine-id>`, `service:<catalog-id>`, NPM host type plus NPM ID, and `domain:<lowercase-domain>`). Nodes have type, label, state, source, safe metadata, and a detail URL. Edges have source/target node IDs, one of `runs_on`, `connected_to`, `routes_to`, `exposes`, `belongs_to`, or `depends_on`, confidence, evidence, source, and manual flag.
+
+## AdGuard Home
+
+`ADGUARD_MODE=mock|real` selects an adapter that uses HTTP Basic Auth and only the official rewrite operations: `GET /control/rewrite/list`, `POST /control/rewrite/add`, `POST /control/rewrite/delete`, and `PUT /control/rewrite/update`. The OpenAPI schema defines rewrite list as an array of records with `domain`, `answer`, and optional `enabled`; no record type is sent because AdGuard derives A/AAAA/CNAME from the answer. The adapter derives the display type and treats missing `enabled` as unknown. Credentials are process environment only and never enter SQLite, response payloads, graph metadata, or logs. [Official OpenAPI schema](https://github.com/AdguardTeam/AdGuardHome/blob/master/openapi/openapi.yaml).
+
+Mutation APIs read the current upstream list first, validate host/IP values, reject existing target-domain conflicts, then call one documented mutation endpoint. Ownership is recorded by stable hash of normalized domain + answer only after create succeeds. Existing records remain unmanaged. Update/delete of unmanaged records requires an explicit confirmation flag; that operation does not grant Homelab Manager ownership. No batch cleanup or unrelated AdGuard settings operations exist. A version that rejects `enabled` can be used with the field omitted; the UI reports that state as unknown.
+
+Graph adds `dns_server`, `dns_rewrite`, and `dns_endpoint`. CNAME answers create explicit domain edges and bounded (16 hop) chain links with cycle detection. A/AAAA answers create IP endpoint nodes with the address as evidence; they correlate to a Docker container only on exact inspected IP, and ambiguous IP matches are weak. Exact DNS domain equality may connect the rewrite to a Service Catalog URL hostname; similar names never match. An outage adds an unavailable source while Docker, NPM, and catalog nodes continue to render.
 
 Confidence rules: `confirmed` requires direct engine facts or exact IP plus internal port evidence; `probable` requires a unique alias/name plus matching port or exact Service Catalog endpoint; `weak` is used for name-only or ambiguous matches; `unknown` is reserved for unproven relationships, which are not emitted as inferred edges. Matching names alone never establish a confirmed relation. Domain edges reflect NPM's declared domain list. The builder queries existing adapters and catches source errors independently, so available sources remain visible while source status reports unavailable/partial.
 

@@ -12,6 +12,10 @@ services:
       NPM_BASE_URL: ${NPM_BASE_URL:-}
       NPM_EMAIL: ${NPM_EMAIL:-}
       NPM_PASSWORD: ${NPM_PASSWORD:-}
+      ADGUARD_MODE: ${ADGUARD_MODE:-mock}
+      ADGUARD_BASE_URL: ${ADGUARD_BASE_URL:-}
+      ADGUARD_USERNAME: ${ADGUARD_USERNAME:-}
+      ADGUARD_PASSWORD: ${ADGUARD_PASSWORD:-}
     volumes:
       - homelab-data:/data
     restart: unless-stopped
