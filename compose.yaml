@@ -2,7 +2,7 @@ services:
   homelab-manager:
     build: .
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
       DATABASE_PATH: /data/homelab.db
       DOCKER_MODE: ${DOCKER_MODE:-mock}

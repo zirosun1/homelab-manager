@@ -5,7 +5,7 @@ from functools import wraps
 from contextlib import contextmanager
 from urllib.parse import urlparse, quote
 import httpx
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -14,6 +14,7 @@ from app.npm_adapter import NPMAdapter, NPMError, NPMNotFound, NPMAuthentication
 from app.adguard_adapter import AdGuardAdapter, AdGuardError, AdGuardAuthenticationError, AdGuardUnavailable, AdGuardInvalidResponse, AdGuardConflict, AdGuardNotFound, AdGuardRateLimited, normalize_record, rewrite_id
 from app.correlation import correlate_backend
 from app.graph_service import GraphService, GraphEdge, GraphNode, GraphDocument, EdgeType, Confidence, valid_relationship, NODE_TYPES, CONFIDENCE_LEVELS
+from app.database import migrate, connect
 import uuid
 
 DB_PATH = os.getenv('DATABASE_PATH', '/data/homelab.db')
@@ -29,38 +30,31 @@ app.state.adguard_adapter = AdGuardAdapter(ADGUARD_MODE,os.getenv('ADGUARD_BASE_
 ADGUARD_MUTATION_LOCK=threading.RLock()
 app.mount('/static', StaticFiles(directory='app/static'), name='static')
 
+@app.middleware('http')
+async def protect_local_mutations_from_cross_origin(request: Request, call_next):
+    # JSON writes are usable by the same-origin local UI. Reject browser requests
+    # whose Origin differs from the loopback app origin (CSRF protection).
+    if request.method in {'POST','PUT','PATCH','DELETE'}:
+        origin=request.headers.get('origin')
+        if origin:
+            parsed=urlparse(origin)
+            if parsed.scheme != request.url.scheme or parsed.netloc.lower()!=request.headers.get('host','').lower():
+                from fastapi.responses import JSONResponse
+                return JSONResponse({'detail':'Cross-origin mutation rejected'},status_code=403)
+    return await call_next(request)
+
 @contextmanager
 def db():
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    con = sqlite3.connect(DB_PATH); con.row_factory = sqlite3.Row
+    migrate(DB_PATH, docker_adapter().engine_id)
+    con = connect(DB_PATH)
     try:
-        con.execute('''CREATE TABLE IF NOT EXISTS services (id INTEGER PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL DEFAULT 'Other', url TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', container TEXT NOT NULL DEFAULT '')''')
-        con.execute('''CREATE TABLE IF NOT EXISTS npm_service_links (host_id TEXT PRIMARY KEY, service_id INTEGER, container_id TEXT, updated_on TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
-        con.execute('''CREATE TABLE IF NOT EXISTS adguard_managed_rewrites (id TEXT PRIMARY KEY, domain TEXT NOT NULL, answer TEXT NOT NULL, UNIQUE(domain,answer))''')
-        con.execute('''CREATE TABLE IF NOT EXISTS graph_manual_relationships (id TEXT PRIMARY KEY, source_node TEXT NOT NULL, target_node TEXT NOT NULL, type TEXT NOT NULL, confidence TEXT NOT NULL, evidence TEXT NOT NULL, source_node_snapshot TEXT NOT NULL, target_node_snapshot TEXT NOT NULL, created_on TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_on TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(source_node,target_node,type))''')
-        columns={row['name'] for row in con.execute('PRAGMA table_info(graph_manual_relationships)')}
-        if 'evidence_source' not in columns:
-            con.execute("ALTER TABLE graph_manual_relationships ADD COLUMN evidence_source TEXT NOT NULL DEFAULT 'operator_assertion'")
-        # Migrate legacy single-engine IDs and snapshots without changing manual edge IDs.
-        engine_id=docker_adapter().engine_id
-        def qualify(node_id):
-            if node_id=='host:docker-engine':return f'host:docker-engine:{engine_id}'
-            if node_id.startswith('docker_container:') and node_id.count(':')==1:return f'docker_container:{engine_id}:{node_id.split(":",1)[1]}'
-            if node_id.startswith('docker_network:') and node_id.count(':')==1:return f'docker_network:{engine_id}:{node_id.split(":",1)[1]}'
-            return node_id
-        for row in con.execute('SELECT id,source_node,target_node,source_node_snapshot,target_node_snapshot FROM graph_manual_relationships').fetchall():
-            source=qualify(row['source_node']);target=qualify(row['target_node'])
-            snapshots=[]
-            for key,node_id in (('source_node_snapshot',source),('target_node_snapshot',target)):
-                snapshot=json.loads(row[key]); old_id=snapshot.get('id');snapshot['id']=qualify(old_id or node_id)
-                if snapshot['id']!=old_id:
-                    snapshot.setdefault('metadata',{})['engine_id']=engine_id
-                    snapshot['url']='/api/graph/nodes/'+quote(snapshot['id'],safe='')
-                snapshots.append(json.dumps(snapshot))
-            if source!=row['source_node'] or target!=row['target_node'] or snapshots[0]!=row['source_node_snapshot'] or snapshots[1]!=row['target_node_snapshot']:
-                con.execute('UPDATE graph_manual_relationships SET source_node=?,target_node=?,source_node_snapshot=?,target_node_snapshot=? WHERE id=?',(source,target,*snapshots,row['id']))
-        yield con; con.commit()
-    finally: con.close()
+        yield con
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
 
 class ServiceIn(BaseModel):
     name: str = Field(min_length=1, max_length=100)

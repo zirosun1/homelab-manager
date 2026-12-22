@@ -1,6 +1,6 @@
 # Service Lifecycle Management — Design & Architecture
 
-Status: design only. This document proposes an implementation; no lifecycle endpoints, workers, schema, or resource operations are implemented by this design task.
+Status: design plus foundation. The SQLite schema, typed models, journal, audit events, and lease primitives are implemented. Lifecycle Preview/Apply endpoints, planner, and all resource operations remain unimplemented.
 
 ## Goals and boundaries
 
@@ -12,11 +12,11 @@ No rollback is assumed. A DNS rewrite may be removed only when ownership is prov
 
 ## Existing architecture and gaps
 
-The app is a FastAPI monolith with adapters in `app/*_adapter.py`, GraphService in `app/graph_service.py`, a static browser client in `app/static/index.html`, and SQLite access in `app/main.py`. `db()` currently ensures tables and applies a small graph migration on connection; there is no versioned migration runner, authenticated-user model, durable job queue, persisted health history, or network-aware set of service URLs.
+The app is a FastAPI monolith with adapters in `app/*_adapter.py`, GraphService in `app/graph_service.py`, a static browser client in `app/static/index.html`, and SQLite access in `app/main.py`. The versioned migration runner and durable operation journal/lease foundation now exist. There is no authenticated-user model, lifecycle action dispatcher, persisted health history, or network-aware set of service URLs.
 
 The Service Catalog uses integer IDs and currently stores one URL and an optional container string. Health checks are synchronous, on-demand HTTP requests with a three-second timeout; they return results but do not persist history. NPM's `npm_service_links` are local associations, not NPM ownership. AdGuard rewrites created by this app are tracked in `adguard_managed_rewrites`; that is the current ownership evidence. Graph manual relationships are operator assertions and are not lifecycle ownership.
 
-Before enabling Apply, implementation must introduce versioned transactional SQLite migrations, an authenticated operator identity (or explicitly constrain Apply to a trusted local-only deployment), operation persistence, and a durable execution/recovery mechanism. The current process-local AdGuard `RLock` protects one process only and does not coordinate multiple app workers or replicas.
+The versioned migration runner, operation persistence and lease primitives now exist. The current identity is a single trusted local operator, not an authenticated multi-user principal. Apply remains disabled because there is no planner, action executor, or proven multi-process recovery. The current process-local AdGuard `RLock` protects one process only and does not coordinate multiple app workers or replicas.
 
 ## Workflow
 
@@ -92,7 +92,7 @@ These are proposed contracts only; none are implemented by this design task.
 
 ### `POST /api/lifecycle/previews`
 
-Input: normalized service draft, requested capabilities, optional DNS desired state, and configured access targets. The server derives the actor from authentication; it must not trust an arbitrary `initiator` field. Current app has no authentication, so Apply must stay disabled until this is addressed or deployment is explicitly restricted to a trusted local operator boundary.
+Input: normalized service draft, requested capabilities, optional DNS desired state, and configured access targets. The server derives the actor from the trusted local boundary; it must not trust an arbitrary `initiator` field. Current identity is `local_operator`. Remote access requires an authenticated principal before Apply can be enabled.
 
 Response `200`: `preview_id`, `expires_at`, `digest`, normalized draft, source availability, warnings, conflicts, and ordered steps. Each step includes action, safe resource reference, ownership state, evidence, precondition fingerprint, supported/blocked status, and whether it is required. No credentials, authorization headers, Docker environment values, private keys, or raw upstream exception text may appear.
 
@@ -116,15 +116,15 @@ Explicitly resumes a paused/partial operation after a fresh read-only reconcilia
 
 No lifecycle endpoint deletes a catalog service or external resource as automatic rollback. Any future delete workflow requires its own preview, ownership proof, confirmation and audit trail.
 
-## Persistence proposal
+## Persistence model and future extensions
 
-Use SQLite with explicit schema versioning and migrations inside transactions. Do not rely on `CREATE TABLE IF NOT EXISTS` alone for lifecycle schema evolution. Enable foreign key enforcement per connection and use `BEGIN IMMEDIATE` for operation/step claims and local ownership commits. Keep external HTTP calls outside long SQLite write transactions.
+The foundational SQLite tables and transactional versioned migrations are implemented. Continue using SQLite migrations inside transactions for future extensions. Do not rely on `CREATE TABLE IF NOT EXISTS` alone for lifecycle schema evolution. Enable foreign key enforcement per connection and use `BEGIN IMMEDIATE` for operation/step claims and local ownership commits. Keep external HTTP calls outside long SQLite write transactions.
 
-Proposed tables:
+Current foundation tables and future additions:
 
-- `lifecycle_previews`: `id`, safe normalized draft JSON, plan JSON, digest, policy version, created/expiry timestamps, source snapshot fingerprints, actor ID, consumed timestamp. Treat preview data as safe allowlisted data, not arbitrary upstream JSON.
-- `lifecycle_operations`: `id`, optional `service_id`, minimal service snapshot, actor ID, status, preview ID/digest, idempotency key, created/updated/completed timestamps, operation version, sanitized terminal code, reconciliation flag. Retain audit rows after service deletion; avoid a cascading foreign key that erases history.
-- `lifecycle_operation_steps`: `id`, operation ID, ordinal, resource kind, action, safe external key, status, ownership-at-plan, precondition fingerprint, safe intended-state JSON, safe observed-result JSON, sanitized error code, attempt count, started/completed timestamps, and unique `(operation_id, ordinal)`.
+- `lifecycle_previews` (implemented): `id`, safe normalized draft JSON, plan JSON, digest, policy version, created/expiry timestamps, source snapshot fingerprints, actor ID, consumed timestamp. Treat preview data as safe allowlisted data, not arbitrary upstream JSON.
+- `lifecycle_operations` (implemented): `id`, optional `service_id`, minimal service snapshot, actor ID, status, preview ID/digest, idempotency key, created/updated/completed timestamps, operation version, sanitized terminal code, reconciliation flag. Retain audit rows after service deletion; avoid a cascading foreign key that erases history.
+- `lifecycle_operation_steps` (implemented): `id`, operation ID, ordinal, resource kind, action, safe external key, status, ownership-at-plan, precondition fingerprint, safe intended-state JSON, safe observed-result JSON, sanitized error code, attempt count, started/completed timestamps, and unique `(operation_id, ordinal)`.
 - `lifecycle_resource_ownership` only if a unified ownership ledger is adopted: resource kind + canonical external key unique, service ID, ownership state, creator operation/step, first/last observed times and safe state fingerprint. Migrate AdGuard ownership atomically or keep AdGuard's existing table authoritative; never use two writable sources of truth.
 
 Do not store passwords, tokens, Authorization, full Docker inspect data, container environment, NPM certificate metadata/private keys, arbitrary response bodies, or sensitive URL query strings. Hashes should be over canonical safe fields. Audit errors are stable codes plus user-safe messages, not exception strings.
@@ -157,3 +157,11 @@ Add a separate Lifecycle page/flow, not more controls on the Dashboard. Show a d
 8. Keep NPM, Docker mutation, TrueNAS and actual infrastructure integration excluded unless separately designed, authorized and tested in disposable environments.
 
 Release gates: preview causes zero upstream writes; Apply requires authenticated operator and exact digest; each effect is durably journaled and verified; unknown outcomes never trigger blind retries; unmanaged resources remain unmanaged; secrets are absent from DB/API/logs; Docker requests remain GET-only via Socket Proxy; NPM remains read-only; unit/API/frontend and mock workflow tests pass. Real integration is a separate opt-in activity with a disposable test environment and explicit authorization.
+
+## Foundation implementation status (2026-12)
+
+Implemented after the design was written: versioned `schema_migrations`/`user_version` upgrades, a one-time legacy DB backup, foreign-key-enabled connections, the lifecycle preview/operation/step/audit schema, typed models and transition guards, a SQLite journal with idempotency uniqueness and fenced leases, sanitized snapshot/error-code handling, and concurrency/restart/expiry tests. This is still foundation-only: there are no lifecycle Preview/Apply HTTP endpoints, no planner, no action dispatcher, and no AdGuard/Docker/NPM lifecycle calls.
+
+The operator choice is a single trusted local operator for this prototype. Compose binds port 8000 to loopback, state-changing requests reject cross-origin browser Origins, and the journal records `local_operator` / `trusted_loopback`. There are no app passwords or sessions to persist or terminate; access relies on the local OS account. This boundary does not provide per-user attribution and is not suitable for LAN, Tailscale, reverse-proxy, or NAS exposure. Before Apply or remote access, implement authentication and session revocation, protect all existing mutating routes, and add CSRF tokens (same-origin checking remains defense in depth). The current AdGuard mutation lock is still process-local; one Uvicorn worker and one application replica remain required.
+
+A worker may release a claimed step back to `planned` only with an explicit assertion that the action never began; release advances its fencing token and is audited. Once an action may have started, the only safe outcomes are verified success/failure or `unknown` followed by reconciliation.

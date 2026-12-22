@@ -41,3 +41,9 @@
 - Added `LIFECYCLE_DESIGN.md` describing preview-before-apply workflow, operation/step state model, API contracts, ownership semantics, safe persistence, failure reconciliation, recovery, and staged acceptance gates.
 - Updated architecture and roadmap to record current prerequisites and strict initial scope: Service Catalog and policy-approved AdGuard DNS only; Docker and NPM remain read-only.
 - Design-only change. No lifecycle runtime code, database schema, endpoints, Docker/NPM/AdGuard connections, or external mutations were added or run.
+
+## Unreleased — Lifecycle Foundation
+- Added sequential SQLite migrations (`schema_migrations` and `user_version`) with transactional rollback, a pre-migration backup for existing databases, foreign-key enforcement, and preservation of existing catalog, graph, NPM-link, and AdGuard ownership tables.
+- Added typed lifecycle preview/operation/step/actor/ownership models, state transition checks, operation/step/audit tables, idempotency-key uniqueness, atomic leases, fencing, recovery of expired work, and quarantine of unknown outcomes without automatic retry.
+- Added safe snapshot/error-code validation and local operator identity. Compose now binds the app to loopback and cross-origin state-changing browser requests are rejected.
+- Foundation only: no Preview/Apply endpoints, lifecycle action runner, or real AdGuard/NPM/Docker mutation was added. Remote authentication is required before remote exposure or Apply.

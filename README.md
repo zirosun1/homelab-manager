@@ -147,4 +147,8 @@ node --test tests/adguard_ui.test.cjs
 
 ## Service Lifecycle Management design
 
-A design-only proposal is available in [LIFECYCLE_DESIGN.md](LIFECYCLE_DESIGN.md). It specifies read-only previews, explicit digest-bound confirmation, durable per-step status, ownership boundaries, and reconciliation of uncertain outcomes. Lifecycle execution is not implemented. The current app has no authentication or durable operation worker, so Apply must remain disabled until those prerequisites are implemented and tested. The proposed initial scope is catalog entries and explicitly owned AdGuard rewrites; Docker remains read-only through Socket Proxy and NPM remains read-only.
+A design-only proposal is available in [LIFECYCLE_DESIGN.md](LIFECYCLE_DESIGN.md). It specifies read-only previews, explicit digest-bound confirmation, durable per-step status, ownership boundaries, and reconciliation of uncertain outcomes. Lifecycle execution is not implemented. There is no application authentication or lifecycle action worker yet, so Apply must remain disabled until those pieces are implemented and tested. The proposed initial scope is catalog entries and explicitly owned AdGuard rewrites; Docker remains read-only through Socket Proxy and NPM remains read-only.
+
+## Local operator boundary
+
+Compose publishes the app at `127.0.0.1:8000` only. The prototype records lifecycle foundation actions as the single `local_operator`; it has no application login or session. State-changing browser requests must be same-origin. Do not change the port mapping to expose the app to LAN/Tailscale or place it behind a remote proxy yet. Remote access and Lifecycle Apply require authentication, session revocation, protection for all mutation routes, and explicit CSRF tokens. The Lifecycle journal foundation exists, but lifecycle Preview/Apply and external lifecycle actions are not implemented.
