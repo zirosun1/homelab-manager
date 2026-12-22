@@ -47,3 +47,17 @@
 - Added typed lifecycle preview/operation/step/actor/ownership models, state transition checks, operation/step/audit tables, idempotency-key uniqueness, atomic leases, fencing, recovery of expired work, and quarantine of unknown outcomes without automatic retry.
 - Added safe snapshot/error-code validation and local operator identity. Compose now binds the app to loopback and cross-origin state-changing browser requests are rejected.
 - Foundation only: no Preview/Apply endpoints, lifecycle action runner, or real AdGuard/NPM/Docker mutation was added. Remote authentication is required before remote exposure or Apply.
+
+
+## Unreleased — Lifecycle Foundation audit
+- Added schema v3 with per-target pre-migration backups, backup integrity/version checks, migration-history validation, stale temp-backup recovery, and safe preservation of malformed Graph snapshots.
+- Bound idempotency to a canonical request fingerprint, hashed keys in SQLite, and kept operation+step+audit creation atomic.
+- Bound step leases to current operation versions and unexpired leases; stale workers cannot finish, release, or finalize operations. Added explicit read-only unknown reconciliation and stricter terminal-state checks.
+- Made audit rows append-only and tightened recursive safe-field handling, actor/worker identity validation, URL credential stripping/rejection, and secret-key filtering.
+- Added regression coverage and documented confirmed findings in `LIFECYCLE_AUDIT.md`. No Preview/Apply endpoint or external action was added.
+
+## Unreleased — Lifecycle Foundation final review
+- Existing per-version migration backups are checked against a canonical logical fingerprint of the current source DB; changed source contents stop migration without deleting or overwriting the old backup.
+- Tightened safe serialization across allowed string fields: non-HTTP(S) URL schemes and inline Basic/Bearer/API key/refresh token patterns are rejected, HTTP(S) query/fragment data is stripped, and arbitrary `result` bodies are no longer allowlisted.
+- Added fixed-clock lease regressions for worker death before step claim, operation/step lease expiry in either order, and stale finish/release rejection. Expired running work remains unknown and is never retried.
+- Documented that recovery is claim-triggered and an expired applying operation may remain visible until a future claimant/reaper; no worker was added.

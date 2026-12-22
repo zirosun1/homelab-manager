@@ -74,7 +74,7 @@ NPM_INTEGRATION=1 .venv/bin/pytest -q tests/test_npm_integration.py
 
 This test performs only login and GET requests. It does not create/change/delete hosts, certificates, or credentials.
 
-Latest verification after AdGuard hardening: **65 passed, 7 skipped** in the Python suite; **5 passed** in the local Docker Desktop integration suite; **8 passed** across Node frontend suites. The skipped checks include opt-in real AdGuard/NPM tests. AdGuard Home and NPM remained mock-only; TrueNAS was not contacted.
+Latest Lifecycle Foundation audit verification: **96 passed, 7 skipped** in the Python suite and **8 passed** in Node frontend tests. The local Compose app was rebuilt in mock mode and `/api/health` returned HTTP 200 on loopback. Docker integration and real AdGuard/NPM tests were not run for the audit; TrueNAS was not contacted.
 
 ## Stop
 
@@ -151,4 +151,4 @@ A design-only proposal is available in [LIFECYCLE_DESIGN.md](LIFECYCLE_DESIGN.md
 
 ## Local operator boundary
 
-Compose publishes the app at `127.0.0.1:8000` only. The prototype records lifecycle foundation actions as the single `local_operator`; it has no application login or session. State-changing browser requests must be same-origin. Do not change the port mapping to expose the app to LAN/Tailscale or place it behind a remote proxy yet. Remote access and Lifecycle Apply require authentication, session revocation, protection for all mutation routes, and explicit CSRF tokens. The Lifecycle journal foundation exists, but lifecycle Preview/Apply and external lifecycle actions are not implemented.
+Compose publishes the app at `127.0.0.1:8000` only. The prototype records lifecycle foundation actions as the single `local_operator`; it has no application login or session. State-changing browser requests must be same-origin. Do not change the port mapping to expose the app to LAN/Tailscale or place it behind a remote proxy yet. Remote access and Lifecycle Apply require authentication, session revocation, protection for all mutation routes, and explicit CSRF tokens. The Lifecycle journal foundation exists, but lifecycle Preview/Apply and external lifecycle actions are not implemented. See [LIFECYCLE_AUDIT.md](LIFECYCLE_AUDIT.md) for audited guarantees and remaining limits.

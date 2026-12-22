@@ -2,13 +2,25 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import fcntl
+import hashlib
+import re
 import sqlite3
 from pathlib import Path
 from urllib.parse import quote
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+log = logging.getLogger(__name__)
+
+
+def _database_fingerprint(con: sqlite3.Connection) -> str:
+    """Hash SQLite's deterministic logical dump, independent of file page layout."""
+    digest=hashlib.sha256()
+    for statement in con.iterdump():
+        digest.update(statement.encode("utf-8"));digest.update(b"\n")
+    return digest.hexdigest()
 
 
 def _backup_existing(path: str, con: sqlite3.Connection) -> None:
@@ -19,13 +31,28 @@ def _backup_existing(path: str, con: sqlite3.Connection) -> None:
     has_user_data = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1").fetchone()
     if not has_user_data:
         return
-    backup = Path(str(p) + ".pre-migration.bak")
+    backup = Path(str(p) + f".pre-migration-v{SCHEMA_VERSION}.bak")
     if backup.exists():
+        try:
+            with sqlite3.connect(f"file:{backup}?mode=ro", uri=True) as saved:
+                check=saved.execute("PRAGMA quick_check").fetchone()[0]
+                saved_version=saved.execute("PRAGMA user_version").fetchone()[0]
+                source_version=con.execute("PRAGMA user_version").fetchone()[0]
+                if check!="ok" or saved_version!=source_version:
+                    raise RuntimeError("Existing pre-migration backup failed integrity/version validation")
+                if _database_fingerprint(saved)!=_database_fingerprint(con):
+                    raise RuntimeError("Existing pre-migration backup does not match current database contents; migration stopped")
+        except sqlite3.DatabaseError as exc:
+            raise RuntimeError("Existing pre-migration backup is unreadable; migration stopped") from exc
         return
     temp = Path(str(backup) + ".tmp")
     try:
+        # A previous process may have crashed while writing this temporary file.
+        if temp.exists():temp.unlink()
         with sqlite3.connect(temp) as dst:
             con.backup(dst)
+            if dst.execute("PRAGMA quick_check").fetchone()[0]!="ok" or _database_fingerprint(dst)!=_database_fingerprint(con):
+                raise RuntimeError("New pre-migration backup failed content validation")
         os.replace(temp, backup)
     finally:
         if temp.exists():
@@ -48,7 +75,9 @@ def _needs_graph_qualification(con: sqlite3.Connection, engine_id: str) -> bool:
     for row in con.execute("SELECT source_node,target_node,source_node_snapshot,target_node_snapshot FROM graph_manual_relationships"):
         if qualify(row[0])!=row[0] or qualify(row[1])!=row[1]:return True
         for raw in (row[2],row[3]):
-            snapshot=json.loads(raw)
+            try:snapshot=json.loads(raw)
+            except (TypeError,ValueError):continue
+            if not isinstance(snapshot,dict):continue
             if qualify(snapshot.get("id", ""))!=snapshot.get("id"):return True
     return False
 
@@ -60,10 +89,20 @@ def _qualify_legacy_graph_ids(con: sqlite3.Connection, engine_id: str) -> None:
         source, target = qualify(row[1]), qualify(row[2])
         snapshots = []
         for raw, node_id in ((row[3], source), (row[4], target)):
-            snapshot = json.loads(raw)
+            try:snapshot = json.loads(raw)
+            except (TypeError,ValueError):
+                log.warning("preserving malformed legacy graph snapshot during engine ID migration")
+                snapshots.append(raw);continue
+            if not isinstance(snapshot,dict):
+                log.warning("preserving non-object legacy graph snapshot during engine ID migration")
+                snapshots.append(raw);continue
             old_id = snapshot.get("id")
             snapshot["id"] = qualify(old_id or node_id)
             if snapshot["id"] != old_id:
+                metadata=snapshot.get("metadata")
+                if metadata is not None and not isinstance(metadata,dict):
+                    log.warning("preserving malformed legacy graph snapshot metadata during engine ID migration")
+                    snapshots.append(raw);continue
                 snapshot.setdefault("metadata", {})["engine_id"] = engine_id
                 snapshot["url"] = "/api/graph/nodes/" + quote(snapshot["id"], safe="")
             snapshots.append(json.dumps(snapshot))
@@ -122,6 +161,36 @@ def _v2(con: sqlite3.Connection) -> None:
             con.execute(statement)
 
 
+
+def _v3(con: sqlite3.Connection) -> None:
+    con.execute("ALTER TABLE lifecycle_operations ADD COLUMN request_fingerprint TEXT NOT NULL DEFAULT ''")
+    con.execute("ALTER TABLE lifecycle_operation_steps ADD COLUMN lease_operation_version INTEGER")
+    con.execute("CREATE TRIGGER lifecycle_audit_no_update BEFORE UPDATE ON lifecycle_audit BEGIN SELECT RAISE(ABORT,'lifecycle audit is append-only'); END")
+    con.execute("CREATE TRIGGER lifecycle_audit_no_delete BEFORE DELETE ON lifecycle_audit BEGIN SELECT RAISE(ABORT,'lifecycle audit is append-only'); END")
+    # Idempotency values may be caller-provided; retain only a digest in SQLite.
+    for row in con.execute("SELECT id,idempotency_key,actor_id FROM lifecycle_operations").fetchall():
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}",row['actor_id']):
+            raise RuntimeError("legacy operation actor identity is invalid; migration stopped")
+        con.execute("UPDATE lifecycle_operations SET idempotency_key=? WHERE id=?",(hashlib.sha256(row['idempotency_key'].encode()).hexdigest(),row['id']))
+    # Old in-flight rows have no operation-version binding and cannot safely be resumed.
+    now=con.execute("SELECT CURRENT_TIMESTAMP").fetchone()[0]
+    running=con.execute("SELECT id,operation_id FROM lifecycle_operation_steps WHERE status='running'").fetchall()
+    for row in running:
+        con.execute("UPDATE lifecycle_operation_steps SET status='unknown',error_code='upgrade_inflight_unknown',lease_owner=NULL,lease_expires_at=NULL,completed_at=? WHERE id=?",(now,row['id']))
+        con.execute("UPDATE lifecycle_operations SET status='needs_reconciliation',needs_reconciliation=1,lease_owner=NULL,lease_expires_at=NULL,updated_at=?,version=version+1 WHERE id=? AND status='applying'",(now,row['operation_id']))
+        actor=con.execute("SELECT actor_id FROM lifecycle_operations WHERE id=?",(row['operation_id'],)).fetchone()
+        if actor:
+            con.execute("INSERT INTO lifecycle_audit(operation_id,step_id,actor_id,event_type,safe_details_json,created_at) VALUES(?,?,?,'needs_reconciliation',?,?)",(row['operation_id'],row['id'],actor[0],json.dumps({'reason':'upgrade_inflight_unknown'}),now))
+
+
+def _validate_schema_history(con: sqlite3.Connection, version: int) -> None:
+    table=con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'").fetchone()
+    if not table:
+        raise RuntimeError("schema_migrations table is missing for a versioned database")
+    recorded=[r[0] for r in con.execute("SELECT version FROM schema_migrations ORDER BY version")]
+    if recorded!=list(range(1,version+1)):
+        raise RuntimeError("schema_migrations and PRAGMA user_version disagree; migration stopped")
+
 def migrate(path: str, engine_id: str = "local") -> int:
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     # Fast path leaves normal reads lock-free after the schema is current.
@@ -129,6 +198,7 @@ def migrate(path: str, engine_id: str = "local") -> int:
     con.execute("PRAGMA foreign_keys=ON")
     version=con.execute("PRAGMA user_version").fetchone()[0]
     if version==SCHEMA_VERSION and not _needs_graph_qualification(con,engine_id):
+        _validate_schema_history(con,version)
         con.close();return version
     con.close()
     # This process-shared lock protects the first backup and DDL from startup races.
@@ -140,12 +210,14 @@ def migrate(path: str, engine_id: str = "local") -> int:
             if con.execute("PRAGMA foreign_keys").fetchone()[0]!=1:raise RuntimeError("SQLite foreign key enforcement is unavailable")
             version=con.execute("PRAGMA user_version").fetchone()[0]
             if version>SCHEMA_VERSION:raise RuntimeError(f"Database schema version {version} is newer than supported {SCHEMA_VERSION}")
+            if version>0:_validate_schema_history(con,version)
             if version<SCHEMA_VERSION:_backup_existing(path,con)
             con.execute("BEGIN IMMEDIATE")
             try:
                 while version<SCHEMA_VERSION:
                     if version==0:_v1(con,engine_id)
                     elif version==1:_v2(con)
+                    elif version==2:_v3(con)
                     version+=1
                     con.execute("INSERT INTO schema_migrations(version) VALUES(?)",(version,))
                     con.execute(f"PRAGMA user_version={version}")
